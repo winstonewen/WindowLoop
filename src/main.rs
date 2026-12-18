@@ -15,6 +15,7 @@ use windows_sys::Win32::{
     },
 };
 mod folders;
+mod i18n;
 mod layout;
 mod order;
 mod paint;

@@ -23,19 +23,21 @@ impl State {
             .find(|v| v.id == slot.id)
             .map(|v| v.title.clone())
             .unwrap_or_else(|| {
-                format!(
-                    "{}（未打开）",
-                    slot.key.rsplit('\\').next().unwrap_or(&slot.key)
-                )
+                let name = slot.key.rsplit('\\').next().unwrap_or(&slot.key);
+                if i18n::is_zh() {
+                    format!("{name}（未打开）")
+                } else {
+                    format!("{name} (Closed)")
+                }
             })
     }
     pub fn context_actions(&self, i: usize) -> Vec<(String, Action)> {
         let id = self.ids[i];
         let mut list = vec![(
             if self.order.pinned(id) {
-                "取消固定"
+                i18n::tr("取消固定", "Unpin")
             } else {
-                "固定此位置"
+                i18n::tr("固定此位置", "Pin here")
             }
             .to_owned(),
             Pin(id),
@@ -43,15 +45,20 @@ impl State {
         if self.features.on(Folders) {
             let n = self.order.folder(id);
             if n == 0 {
-                list.push(("新建文件夹".into(), Create(id)));
+                list.push((i18n::tr("新建文件夹", "New Folder").into(), Create(id)));
                 for (&k, name) in &self.order.names {
-                    list.push((format!("加入  {name}"), Join(id, k)));
+                    let prefix = i18n::tr("加入", "Add to");
+                    list.push((format!("{prefix}  {name}"), Join(id, k)));
                 }
             } else {
-                list.push(("解散文件夹".into(), Dissolve(n)));
+                list.push((
+                    i18n::tr("解散文件夹", "Ungroup Folder").into(),
+                    Dissolve(n),
+                ));
                 for (idx, slot) in self.order.slots.iter().enumerate() {
                     if slot.folder == n {
-                        list.push((format!("移出  {}", self.label(idx)), Remove(idx, n)));
+                        let prefix = i18n::tr("移出", "Remove");
+                        list.push((format!("{prefix}  {}", self.label(idx)), Remove(idx, n)));
                     }
                 }
             }
@@ -70,8 +77,9 @@ impl State {
             .take(PER_PAGE)
             .cloned()
             .collect();
+        let more = i18n::tr("更多", "More");
         list.push((
-            format!("更多  ·  {}/{}    ›", self.menu_page + 1, pages),
+            format!("{more}  ·  {}/{}    ›", self.menu_page + 1, pages),
             More,
         ));
         list
@@ -137,7 +145,10 @@ impl State {
             self.editing = true;
             self.previews();
         } else if self.error {
-            notify("文件夹或排序保存失败，请检查定序目录写入权限。");
+            notify(i18n::tr(
+                "文件夹或排序保存失败，请检查定序目录写入权限。",
+                "Unable to save folders or order. Please check write permissions for the WindowLoop directory.",
+            ));
         }
     }
 }

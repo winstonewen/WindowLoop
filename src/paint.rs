@@ -1134,9 +1134,9 @@ impl Canvas {
             if let Some((to, action)) = s.drop_target {
                 if i == to {
                     let title = match action {
-                        Some(Action::Merge(..)) => "新建文件夹",
-                        Some(Action::Join(..)) => "加入文件夹",
-                        _ => "移动到这里",
+                        Some(Action::Merge(..)) => i18n::tr("新建文件夹", "New Folder"),
+                        Some(Action::Join(..)) => i18n::tr("加入文件夹", "Add to Folder"),
+                        _ => i18n::tr("移动到这里", "Move Here"),
                     };
                     self.fill_round_grad(
                         xf + 3.,
@@ -1169,7 +1169,7 @@ impl Canvas {
                         match action {
                             Some(Action::Join(_, n)) => &s.order.names[&n],
                             Some(Action::Merge(..)) => &s.item(i).title,
-                            _ => "松开鼠标确认",
+                            _ => i18n::tr("松开鼠标确认", "Release to confirm"),
                         },
                         12,
                         false,
@@ -1324,7 +1324,7 @@ impl Canvas {
         }
     }
     unsafe fn title(&self, logical_w: i32) {
-        let title_w = 84.0;
+        let title_w = if i18n::is_zh() { 84.0 } else { 142.0 };
         let title_x = (logical_w as f32 - title_w) * 0.5;
         self.fill_round_grad(
             title_x,
@@ -1345,7 +1345,17 @@ impl Canvas {
             Rgba(255, 255, 255, 168),
             Rgba(255, 255, 255, 72),
         );
-        self.text(0, 12, logical_w, 32, "定序", 17, true, 0x0f1b2e, DT_CENTER);
+        self.text(
+            0,
+            12,
+            logical_w,
+            32,
+            i18n::tr("定序", "WindowLoop"),
+            17,
+            true,
+            0x0f1b2e,
+            DT_CENTER,
+        );
     }
     unsafe fn menu_body(&self, s: &State) {
         self.backdrop(&[], true);

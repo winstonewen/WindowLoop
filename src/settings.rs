@@ -6,9 +6,9 @@ pub enum Feature {
     Folders,
     Glass,
 }
-const OPTIONS: &[(Feature, &str, &str)] = &[
-    (Folders, "folders", "窗口文件夹"),
-    (Glass, "glass", "毛玻璃背景"),
+const OPTIONS: &[(Feature, &str, &str, &str)] = &[
+    (Folders, "folders", "窗口文件夹", "Window Folders"),
+    (Glass, "glass", "毛玻璃背景", "Liquid Glass"),
 ];
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Features(u32);
@@ -21,7 +21,7 @@ impl Features {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         for line in text.lines() {
             if let Some((key, "0")) = line.trim().split_once('=') {
-                if let Some(&(f, _, _)) = OPTIONS.iter().find(|(_, name, _)| *name == key) {
+                if let Some(&(f, _, _, _)) = OPTIONS.iter().find(|(_, name, _, _)| *name == key) {
                     flags.0 |= 1 << f as u8;
                 }
             }
@@ -30,8 +30,12 @@ impl Features {
     }
     pub fn save(self, path: &std::path::Path) -> std::io::Result<()> {
         let mut text = String::from("[features]\r\n");
-        for &(f, key, _) in OPTIONS {
+        for &(f, key, _, _) in OPTIONS {
             text.push_str(&format!("{key}={}\r\n", self.on(f) as u8));
+        }
+        let lang_line = i18n::ini_override_line();
+        if !lang_line.is_empty() {
+            text.push_str(lang_line);
         }
         let temp = path.with_extension("ini.tmp");
         std::fs::write(&temp, text)?;
@@ -39,15 +43,20 @@ impl Features {
     }
     pub unsafe fn menu(self, parent: HMENU) {
         let m = CreatePopupMenu();
-        for (i, &(f, _, title)) in OPTIONS.iter().enumerate() {
+        for (i, &(f, _, zh, en)) in OPTIONS.iter().enumerate() {
             AppendMenuW(
                 m,
                 MF_STRING | if self.on(f) { MF_CHECKED } else { 0 },
                 300 + i,
-                w(title).as_ptr(),
+                w(i18n::tr(zh, en)).as_ptr(),
             );
         }
-        AppendMenuW(parent, MF_POPUP, m as usize, w("功能开关").as_ptr());
+        AppendMenuW(
+            parent,
+            MF_POPUP,
+            m as usize,
+            w(i18n::tr("功能开关", "Features")).as_ptr(),
+        );
     }
 }
 impl State {
@@ -57,13 +66,16 @@ impl State {
         self.ids = self.order.active();
     }
     pub unsafe fn toggle_feature(&mut self, index: usize) {
-        let Some(&(f, _, _)) = OPTIONS.get(index) else {
+        let Some(&(f, _, _, _)) = OPTIONS.get(index) else {
             return;
         };
         let mut next = self.features;
         next.0 ^= 1 << f as u8;
         if next.save(&self.path.with_extension("ini")).is_err() {
-            notify("无法保存功能开关，请检查定序目录的写入权限。");
+            notify(i18n::tr(
+                "无法保存功能开关，请检查定序目录的写入权限。",
+                "Unable to save feature settings. Please check write permissions for the WindowLoop directory.",
+            ));
             return;
         }
         self.features = next;
@@ -136,8 +148,16 @@ pub unsafe fn toggle_startup() {
             }
             if MessageBoxW(
                 null_mut(),
-                w("登录启动项指向另一个版本。要改为当前的定序程序吗？").as_ptr(),
-                w("定序 · 开机自动启动").as_ptr(),
+                w(i18n::tr(
+                    "登录启动项指向另一个版本。要改为当前的定序程序吗？",
+                    "The startup entry points to another copy of WindowLoop. Update it to use this executable?",
+                ))
+                .as_ptr(),
+                w(i18n::tr(
+                    "定序 · 开机自动启动",
+                    "WindowLoop · Launch at Startup",
+                ))
+                .as_ptr(),
                 MB_YESNO | MB_DEFBUTTON2,
             ) != IDYES
             {
@@ -147,9 +167,12 @@ pub unsafe fn toggle_startup() {
         write_startup(HKEY_CURRENT_USER, RUN, true)
     });
     if let Err(code) = result {
-        notify(&format!(
-            "无法更改启动项，请检查当前用户的启动权限或程序路径。\nWindows 错误码 {code}"
-        ))
+        let msg = if i18n::is_zh() {
+            format!("无法更改启动项，请检查当前用户的启动权限或程序路径。\nWindows 错误码 {code}")
+        } else {
+            format!("Unable to update the startup entry. Please check user permissions and path.\nWindows error code {code}")
+        };
+        notify(&msg)
     }
 }
 pub unsafe fn append(menu: HMENU, enabled: bool) {
@@ -157,7 +180,7 @@ pub unsafe fn append(menu: HMENU, enabled: bool) {
         menu,
         MF_STRING | if enabled { MF_CHECKED } else { 0 },
         5,
-        w("开机自动启动").as_ptr(),
+        w(i18n::tr("开机自动启动", "Launch at Startup")).as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
 }
@@ -217,7 +240,7 @@ mod tests {
         assert!(!legacy.on(Glass));
         std::fs::write(&path, "[panel]\r\nsize=150\r\nlayout=five\r\n").unwrap();
         let mut flags = Features::load(&path);
-        for &(f, _, _) in OPTIONS {
+        for &(f, _, _, _) in OPTIONS {
             assert!(flags.on(f));
             flags.0 ^= 1 << f as u8;
             flags.save(&path).unwrap();

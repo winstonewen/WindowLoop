@@ -150,7 +150,12 @@ impl Order {
             return false;
         }
         let n = (1..).find(|n| !self.names.contains_key(n)).unwrap();
-        self.names.insert(n, format!("文件夹 {n}"));
+        let name = if crate::i18n::is_zh() {
+            format!("文件夹 {n}")
+        } else {
+            format!("Folder {n}")
+        };
+        self.names.insert(n, name);
         self.join(id, n)
     }
     pub fn merge(&mut self, a: usize, b: usize) -> bool {

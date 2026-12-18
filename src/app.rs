@@ -48,10 +48,15 @@ unsafe extern "system" fn tray_host_proc(h: HWND, msg: u32, wp: usize, lp: isize
 const TIMER_TRAY_RETRY: usize = 3;
 const TIMER_FOLDER_RESTORE: usize = 4;
 unsafe fn panel(menu: bool) -> usize {
+    let title = if menu {
+        i18n::tr("定序 Menu", "WindowLoop Menu")
+    } else {
+        i18n::tr("定序", "WindowLoop")
+    };
     let h = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
         w("Loop.Panel.RS").as_ptr(),
-        w(if menu { "定序 Menu" } else { "定序" }).as_ptr(),
+        w(title).as_ptr(),
         WS_POPUP,
         0,
         0,
@@ -71,7 +76,7 @@ unsafe fn tray_host() -> usize {
     let h = CreateWindowExW(
         WS_EX_TOOLWINDOW,
         w("Loop.TrayHost.RS").as_ptr(),
-        w("定序 Tray").as_ptr(),
+        w(i18n::tr("定序 Tray", "WindowLoop Tray")).as_ptr(),
         WS_POPUP,
         0,
         0,
@@ -88,7 +93,7 @@ unsafe fn notify(msg: &str) {
     MessageBoxW(
         null_mut(),
         w(msg).as_ptr(),
-        w("定序").as_ptr(),
+        w(i18n::tr("定序", "WindowLoop")).as_ptr(),
         MB_OK | MB_ICONINFORMATION,
     );
 }
@@ -100,7 +105,10 @@ unsafe fn tray(s: &State, op: u32) -> bool {
     n.uCallbackMessage = TRAY;
     n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     n.hIcon = s.icon as HICON;
-    let tip = w("定序  ·  Alt + Tab 切换，右键管理");
+    let tip = w(i18n::tr(
+        "定序  ·  Alt + Tab 切换，右键管理",
+        "WindowLoop  ·  Alt + Tab to switch, right-click for menu",
+    ));
     n.szTip[..tip.len()].copy_from_slice(&tip);
     Shell_NotifyIconW(op, &n) != 0
 }
@@ -114,7 +122,7 @@ unsafe fn tray_menu(s: &mut State) {
     GetCursorPos(&mut p);
     s.features.menu(menu);
     settings::add_menu(menu);
-    AppendMenuW(menu, MF_STRING, 4, w("退出定序").as_ptr());
+    AppendMenuW(menu, MF_STRING, 4, w(i18n::tr("退出定序", "Quit WindowLoop")).as_ptr());
     let h = hwnd(s.tray_host);
     SetForegroundWindow(h);
     let result = TrackPopupMenu(
@@ -148,6 +156,10 @@ fn main() {
 }
 unsafe fn run() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let ini_path = std::env::current_exe()
+        .unwrap()
+        .with_file_name("WindowLoop.ini");
+    i18n::init(&ini_path);
     let demo = std::env::args().any(|v| v == "--verify");
     let resume = std::env::args().any(|v| v == "--resume");
     if resume && !settings::startup_enabled() {
@@ -172,7 +184,10 @@ unsafe fn run() {
         let duplicate = !instance.is_null() && GetLastError() == ERROR_ALREADY_EXISTS;
         if duplicate || !existing.is_null() {
             if !resume {
-                notify("定序已运行。按 Alt + Tab 切换，右键托盘图标可设置或退出。");
+                notify(i18n::tr(
+                    "定序已运行。按 Alt + Tab 切换，右键托盘图标可设置或退出。",
+                    "WindowLoop is already running. Press Alt + Tab to switch, or right-click the tray icon for settings and exit.",
+                ));
             }
             return;
         }
@@ -207,7 +222,10 @@ unsafe fn run() {
         ..Default::default()
     };
     if s.h == 0 || s.menu == 0 || s.tray_host == 0 {
-        notify("无法创建窗口，请重新启动定序。");
+        notify(i18n::tr(
+            "无法创建窗口，请重新启动定序。",
+            "Unable to create the WindowLoop panel. Please restart WindowLoop.",
+        ));
         return;
     }
     UI.store(s.h, SeqCst);
@@ -252,7 +270,10 @@ unsafe fn run() {
         match m.message {
             READY => {
                 if m.wParam == 0 {
-                    notify("无法启用 Alt + Tab，程序将退出。");
+                    notify(i18n::tr(
+                        "无法启用 Alt + Tab，程序将退出。",
+                        "Unable to register the Alt + Tab keyboard hook. WindowLoop will now exit.",
+                    ));
                     break;
                 }
             }
@@ -361,8 +382,13 @@ unsafe fn run() {
 unsafe fn verify(s: &mut State) {
     let count = scan().len();
     s.order = Order::default();
-    s.update(
+    let demo_names = if i18n::is_zh() {
         ["浏览器", "日历", "工作笔记", "项目资料", "照片", "音乐"]
+    } else {
+        ["Browser", "Calendar", "Notes", "Project Docs", "Photos", "Music"]
+    };
+    s.update(
+        demo_names
             .into_iter()
             .enumerate()
             .map(|(i, name)| Item {
