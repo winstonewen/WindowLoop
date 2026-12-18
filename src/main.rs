@@ -33,7 +33,6 @@ fn hwnd(id: usize) -> HWND {
 static UI: AtomicUsize = AtomicUsize::new(0);
 static TASKBAR: AtomicUsize = AtomicUsize::new(0);
 static HELD: AtomicBool = AtomicBool::new(false);
-static NAVIGATION: AtomicBool = AtomicBool::new(true);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static EAT_TAB: AtomicBool = AtomicBool::new(false);
 static IN_MODAL: AtomicBool = AtomicBool::new(false);
@@ -83,9 +82,7 @@ unsafe extern "system" fn keys(code: i32, wp: usize, lp: isize) -> isize {
                         send(FINISH, (key == VK_RETURN) as usize, 0);
                         return 1;
                     }
-                    VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT
-                        if NAVIGATION.load(SeqCst) =>
-                    {
+                    VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => {
                         send(
                             STEP,
                             1,
@@ -236,7 +233,6 @@ struct State {
     in_modal: bool,
     path: PathBuf,
     order: Order,
-    prefs: layout::Preferences,
     features: Features,
     actions: Vec<(String, Action)>,
     menu_page: usize,

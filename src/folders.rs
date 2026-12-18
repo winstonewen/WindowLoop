@@ -6,7 +6,6 @@ pub enum Action {
     Join(usize, u32),
     Remove(usize, u32),
     Dissolve(u32),
-    Rename(u32),
     Merge(usize, usize),
     More,
 }
@@ -32,18 +31,15 @@ impl State {
     }
     pub fn context_actions(&self, i: usize) -> Vec<(String, Action)> {
         let id = self.ids[i];
-        let mut list = vec![];
-        if self.features.on(Pins) {
-            list.push((
-                if self.order.pinned(id) {
-                    "取消固定"
-                } else {
-                    "固定此位置"
-                }
-                .to_owned(),
-                Pin(id),
-            ));
-        }
+        let mut list = vec![(
+            if self.order.pinned(id) {
+                "取消固定"
+            } else {
+                "固定此位置"
+            }
+            .to_owned(),
+            Pin(id),
+        )];
         if self.features.on(Folders) {
             let n = self.order.folder(id);
             if n == 0 {
@@ -85,7 +81,7 @@ impl State {
     }
     // A drop at the center merges. Moving across a card never changes membership.
     pub fn drop_action(&self, from: usize, to: usize, x: i32, y: i32) -> Option<Action> {
-        if from == to || !self.features.on(Folders) || !self.features.on(MergeDrag) {
+        if from == to || !self.features.on(Folders) {
             return None;
         }
         let (left, top) = self.xy(to);
@@ -105,7 +101,7 @@ impl State {
         let changed = match action {
             Pin(id) => {
                 focus = id;
-                self.features.on(Pins) && self.order.toggle(id)
+                self.order.toggle(id)
             }
             _ if !self.features.on(Folders) => false,
             Create(id) => {
@@ -122,16 +118,6 @@ impl State {
             }
             Remove(i, n) => self.order.remove_member(i, n),
             Dissolve(n) => self.order.dissolve(n),
-            Rename(n) => {
-                let Some(old) = self.order.names.get(&n) else {
-                    return;
-                };
-                let Some(name) = rename(old) else {
-                    return;
-                };
-                self.order.names.insert(n, name);
-                true
-            }
             More => return,
         };
         if !changed {
@@ -154,176 +140,6 @@ impl State {
             notify("文件夹或排序保存失败，请检查定序目录写入权限。");
         }
     }
-
-    pub unsafe fn folder_menu(&self, parent: HMENU) -> Vec<Action> {
-        let mut actions = Vec::new();
-        let menu = CreatePopupMenu();
-        let popup = |owner: HMENU, title: &str, m: HMENU, enabled: bool| {
-            AppendMenuW(
-                owner,
-                MF_POPUP | if enabled { 0 } else { MF_GRAYED },
-                m as usize,
-                w(&title.replace('&', "&&")).as_ptr(),
-            );
-        };
-        let mut entry = |m: HMENU, title: &str, action: Action| {
-            AppendMenuW(
-                m,
-                MF_STRING,
-                1000 + actions.len(),
-                w(&title
-                    .chars()
-                    .take(52)
-                    .collect::<String>()
-                    .replace('&', "&&"))
-                .as_ptr(),
-            );
-            actions.push(action);
-        };
-        let free: Vec<_> = self
-            .order
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.folder == 0 && s.id != 0)
-            .collect();
-        let new = CreatePopupMenu();
-        for &(i, slot) in &free {
-            entry(new, &self.label(i), Create(slot.id));
-        }
-        popup(menu, "新建文件夹，选择首个窗口", new, !free.is_empty());
-        for (&n, name) in &self.order.names {
-            let m = CreatePopupMenu();
-            let add = CreatePopupMenu();
-            for &(i, slot) in &free {
-                entry(add, &self.label(i), Join(slot.id, n));
-            }
-            popup(m, "添加窗口", add, !free.is_empty());
-            let remove = CreatePopupMenu();
-            for (i, slot) in self.order.slots.iter().enumerate() {
-                if slot.folder == n {
-                    entry(remove, &self.label(i), Remove(i, n));
-                }
-            }
-            popup(m, "移出窗口", remove, GetMenuItemCount(remove) > 0);
-            entry(m, "重命名…", Rename(n));
-            entry(m, "解散文件夹", Dissolve(n));
-            popup(menu, name, m, true);
-        }
-        popup(parent, "窗口文件夹", menu, self.features.on(Folders));
-        actions
-    }
-}
-
-unsafe extern "system" fn name_proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
-    match msg {
-        WM_COMMAND if matches!(wp & 0xffff, 1 | 2) => {
-            SetWindowLongPtrW(h, GWLP_USERDATA, (wp & 0xffff) as isize);
-            ShowWindow(h, SW_HIDE);
-            0
-        }
-        WM_CLOSE => {
-            ShowWindow(h, SW_HIDE);
-            0
-        }
-        _ => DefWindowProcW(h, msg, wp, lp),
-    }
-}
-unsafe fn rename(old: &str) -> Option<String> {
-    let class = w("Loop.FolderName.RS");
-    let module = GetModuleHandleW(null());
-    let mut wc: WNDCLASSW = zeroed();
-    wc.lpfnWndProc = Some(name_proc);
-    wc.hInstance = module;
-    wc.lpszClassName = class.as_ptr();
-    wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-    wc.hbrBackground = (COLOR_BTNFACE + 1) as HBRUSH;
-    RegisterClassW(&wc);
-    let dpi = GetDpiForSystem() as i32;
-    let px = |v: i32| v * dpi / 96;
-    let h = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
-        class.as_ptr(),
-        w("重命名文件夹").as_ptr(),
-        WS_CAPTION | WS_SYSMENU,
-        (GetSystemMetrics(SM_CXSCREEN) - px(354)) / 2,
-        (GetSystemMetrics(SM_CYSCREEN) - px(152)) / 2,
-        px(354),
-        px(152),
-        null_mut(),
-        null_mut(),
-        module,
-        null(),
-    );
-    if h.is_null() {
-        return None;
-    }
-    let font = CreateFontW(
-        -px(15),
-        0,
-        0,
-        0,
-        400,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        5,
-        0,
-        w("Microsoft YaHei UI").as_ptr(),
-    );
-    let child = |kind: &str, title: &str, id: usize, x, y, width, style| {
-        let c = CreateWindowExW(
-            if id == 3 { WS_EX_CLIENTEDGE } else { 0 },
-            w(kind).as_ptr(),
-            w(title).as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
-            px(x),
-            px(y),
-            px(width),
-            px(31),
-            h,
-            id as HMENU,
-            module,
-            null(),
-        );
-        SendMessageW(c, WM_SETFONT, font as usize, 1);
-        c
-    };
-    let edit = child("EDIT", old, 3, 16, 15, 312, ES_AUTOHSCROLL as u32);
-    child("BUTTON", "确定", 1, 150, 62, 84, BS_DEFPUSHBUTTON as u32);
-    child("BUTTON", "取消", 2, 244, 62, 84, 0);
-    SendMessageW(edit, 0x00c5, 32, 0); // EM_SETLIMITTEXT
-    SendMessageW(edit, 0x00b1, 0, -1); // EM_SETSEL
-    ShowWindow(h, SW_SHOW);
-    SetForegroundWindow(h);
-    SetFocus(edit);
-    let mut msg: MSG = zeroed();
-    while IsWindowVisible(h) != 0 && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-        if msg.message == WM_KEYDOWN
-            && (msg.wParam == VK_RETURN as usize || msg.wParam == VK_ESCAPE as usize)
-        {
-            if msg.wParam == VK_RETURN as usize && GetFocus() != GetDlgItem(h, 2) {
-                SetWindowLongPtrW(h, GWLP_USERDATA, 1);
-            }
-            break;
-        }
-        if IsDialogMessageW(h, &msg) == 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-    let ok = GetWindowLongPtrW(h, GWLP_USERDATA) == 1;
-    let mut text = [0u16; 65];
-    let len = GetWindowTextW(edit, text.as_mut_ptr(), 65);
-    let name = String::from_utf16_lossy(&text[..len as usize])
-        .trim()
-        .replace(['\t', '\r', '\n'], " ");
-    DestroyWindow(h);
-    DeleteObject(font);
-    (ok && !name.is_empty()).then_some(name)
 }
 
 #[cfg(test)]
@@ -352,17 +168,18 @@ mod tests {
         s.demo = true;
         unsafe {
             s.manage(Merge(1, 2));
-            let menu = CreatePopupMenu();
-            let actions = s.folder_menu(menu);
-            assert!(actions.contains(&Join(3, 1)));
-            assert!(actions.contains(&Rename(1)));
-            assert!(actions.contains(&Dissolve(1)));
-            assert_eq!(
-                actions.iter().filter(|a| matches!(a, Remove(..))).count(),
-                2
-            );
-            DestroyMenu(menu);
         }
+        let folder_actions: Vec<_> = s.context_actions(0).into_iter().map(|(_, a)| a).collect();
+        let free_actions: Vec<_> = s.context_actions(1).into_iter().map(|(_, a)| a).collect();
+        assert!(folder_actions.contains(&Dissolve(1)));
+        assert_eq!(
+            folder_actions
+                .iter()
+                .filter(|a| matches!(a, Remove(..)))
+                .count(),
+            2
+        );
+        assert!(free_actions.contains(&Join(3, 1)));
         assert_eq!(s.ids, [2, 3]);
         assert_eq!(s.order.members(2), [2, 1]);
         assert_eq!(s.drop_action(1, 0, 240, 110), Some(Join(3, 1)));

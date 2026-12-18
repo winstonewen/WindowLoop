@@ -100,11 +100,7 @@ unsafe fn tray(s: &State, op: u32) -> bool {
     n.uCallbackMessage = TRAY;
     n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     n.hIcon = s.icon as HICON;
-    let tip = w(if ENABLED.load(SeqCst) {
-        "定序  ·  Alt + Tab 切换，右键管理"
-    } else {
-        "定序  ·  已暂停"
-    });
+    let tip = w("定序  ·  Alt + Tab 切换，右键管理");
     n.szTip[..tip.len()].copy_from_slice(&tip);
     Shell_NotifyIconW(op, &n) != 0
 }
@@ -116,25 +112,8 @@ unsafe fn tray_menu(s: &mut State) {
     let menu = CreatePopupMenu();
     let mut p = zeroed();
     GetCursorPos(&mut p);
-    let state = ENABLED.load(SeqCst);
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        1,
-        w(if state {
-            "暂停，使用系统切换器"
-        } else {
-            "启用定序"
-        })
-        .as_ptr(),
-    );
     s.features.menu(menu);
-    s.update(scan());
-    let actions = s.folder_menu(menu);
-    settings::add_menu(menu, s.prefs);
-    AppendMenuW(menu, MF_STRING, 2, w("操作说明").as_ptr());
-    AppendMenuW(menu, MF_STRING, 3, w("清除固定与排序…").as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    settings::add_menu(menu);
     AppendMenuW(menu, MF_STRING, 4, w("退出定序").as_ptr());
     let h = hwnd(s.tray_host);
     SetForegroundWindow(h);
@@ -150,20 +129,10 @@ unsafe fn tray_menu(s: &mut State) {
     DestroyMenu(menu);
     PostMessageW(h, WM_NULL, 0, 0);
     match result {
-        1 => s.toggle_feature(0),
-        2=>notify("按住 Alt，按 Tab 选择，Shift + Tab 反向。松开 Alt 确认，Esc 取消。\n\n把卡片拖到另一张卡片中央可合并，拖到文件夹中央可加入。拖到边缘可排序。右键卡片可固定或分组。选择文件夹可同时恢复其中已打开的窗口。右键文件夹可移出成员或解散。整理时松开 Alt 不会切换。\n\n托盘的「窗口文件夹」可添加、移出成员或重命名。通过「功能开关」独立控制分组、固定、置前、拖动、预览等功能。"),
-        3=>if MessageBoxW(null_mut(),w("清除固定和排序？文件夹及其中的窗口会保留。").as_ptr(),w("定序").as_ptr(),MB_YESNO|MB_DEFBUTTON2)==IDYES{
-            for slot in &mut s.order.slots {slot.pin=false;}
-            s.order.slots.retain(|slot|slot.folder!=0);
-            s.update(scan());
-            s.persist();
-        },
-        4=>send(QUIT,0,0),
-        5=>settings::toggle_startup(),
-        100..=299=>settings::apply(s,result as usize),
-        300..=399=>s.toggle_feature(result as usize-300),
-        n if n>=1000=>if let Some(&action)=actions.get(n as usize-1000){s.manage(action);},
-        _=>{}
+        4 => send(QUIT, 0, 0),
+        5 => settings::toggle_startup(),
+        300..=399 => s.toggle_feature(result as usize - 300),
+        _ => {}
     }
     s.in_modal = false;
     IN_MODAL.store(false, SeqCst);
@@ -203,7 +172,7 @@ unsafe fn run() {
         let duplicate = !instance.is_null() && GetLastError() == ERROR_ALREADY_EXISTS;
         if duplicate || !existing.is_null() {
             if !resume {
-                notify("定序已运行。按 Alt + Tab 切换，右键托盘图标可暂停或退出。");
+                notify("定序已运行。按 Alt + Tab 切换，右键托盘图标可设置或退出。");
             }
             return;
         }
@@ -233,7 +202,6 @@ unsafe fn run() {
         tray_host: tray_host(),
         scale: 1.,
         order: Order::load(&path),
-        prefs: layout::Preferences::load(&path.with_extension("ini")),
         path,
         demo,
         ..Default::default()
@@ -335,7 +303,7 @@ unsafe fn run() {
                 s.mouse(menu, m.message, x, y);
             }
             WM_MOUSEWHEEL => {
-                if s.shown && s.menu_at.is_none() && s.features.on(Wheel) {
+                if s.shown && s.menu_at.is_none() {
                     s.turn_page(if (m.wParam >> 16) as i16 > 0 { -1 } else { 1 });
                 }
             }

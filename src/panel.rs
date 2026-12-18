@@ -125,9 +125,6 @@ impl State {
         (l + 206, t + 9, 22, 22)
     }
     pub fn hit_close(&self, x: i32, y: i32) -> Option<usize> {
-        if !self.features.on(Close) {
-            return None;
-        }
         self.range().find(|&i| {
             if self.order.folder(self.ids[i]) != 0 {
                 return false;
@@ -169,7 +166,7 @@ impl State {
         let (sw, sh) = (r.right - r.left, r.bottom - r.top);
         let (mut dx, mut dy) = (96, 96);
         GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        (self.scale, self.cols, self.rows) = self.prefs.grid(self.ids.len() as i32, sw, sh, dx);
+        (self.scale, self.cols, self.rows) = layout::grid(self.ids.len() as i32, sw, sh, dx);
         self.width = self.cols * 248 + 28;
         self.height = self.rows * 180 + 68;
         self.origin = center_in_work_area(r, self.px(self.width), self.px(self.height));
@@ -182,7 +179,7 @@ impl State {
     pub unsafe fn previews(&mut self) {
         self.clear_thumbs();
         self.shown_page = self.page();
-        if self.demo || !self.features.on(Previews) {
+        if self.demo {
             return;
         }
         for i in self.range() {
@@ -286,7 +283,7 @@ impl State {
                 });
             if current != 0 && current != self.last_foreground {
                 self.last_foreground = current;
-                if self.features.on(Promote) && self.order.promote_unpinned(current) {
+                if self.order.promote_unpinned(current) {
                     self.ids = self.order.active();
                     self.changed = true;
                 }
@@ -348,7 +345,7 @@ impl State {
         self.draw();
     }
     unsafe fn activate_card(&mut self, id: usize) {
-        if self.order.folder(id) == 0 || !self.features.on(RaiseGroup) {
+        if self.order.folder(id) == 0 || !self.features.on(Folders) {
             if IsWindow(hwnd(id)) != 0 {
                 self.activate(hwnd(id), false);
             }
@@ -366,7 +363,7 @@ impl State {
                 })
             })
             .collect();
-        if members.len() > 1 && self.features.on(NormalFirst) {
+        if members.len() > 1 {
             prioritize_normal(&mut members);
         }
         let Some((&first, others)) = members.split_first() else {
@@ -411,7 +408,6 @@ impl State {
             || self.shown
             || HELD.load(SeqCst)
             || !ENABLED.load(SeqCst)
-            || !self.features.on(RaiseGroup)
             || !self.features.on(Folders)
         {
             return;
@@ -434,9 +430,7 @@ impl State {
             }
         }
         if members.contains(&fg) {
-            if self.features.on(NormalFirst) {
-                prioritize_normal(&mut members);
-            }
+            prioritize_normal(&mut members);
             // Check against the entire desktop, not only relative order inside
             // the folder: an unrelated maximized window can hide the second app.
             let mut visible: Vec<usize> = Vec::new();
@@ -520,8 +514,7 @@ impl State {
         }
     }
     pub unsafe fn on_foreground(&mut self, fg: HWND) {
-        if !self.features.on(Promote)
-            || self.shown
+        if self.shown
             || !ENABLED.load(SeqCst)
             || fg.is_null()
             || IsWindow(fg) == 0
@@ -578,7 +571,7 @@ impl State {
         let Some(&target_id) = self.ids.get(i) else {
             return;
         };
-        if !self.features.on(Close) || self.order.folder(target_id) != 0 {
+        if self.order.folder(target_id) != 0 {
             return;
         }
         let selected_id = self.ids.get(self.sel).copied();
@@ -639,7 +632,7 @@ impl State {
         self.bg_blur.clear();
         self.backdrop.get_mut().clear();
         if commit && !self.editing && target_id != 0 {
-            if self.features.on(Promote) && self.order.promote_unpinned(target_id) {
+            if self.order.promote_unpinned(target_id) {
                 self.ids = self.order.active();
                 self.changed = true;
             }
@@ -751,11 +744,6 @@ impl State {
                 }
                 if let Some((from, a, b)) = self.press {
                     if !self.drag && ((x - a).abs() > 5 || (y - b).abs() > 5) {
-                        if !self.features.on(Drag)
-                            && !(self.features.on(Folders) && self.features.on(MergeDrag))
-                        {
-                            return;
-                        }
                         self.drag = true;
                         self.editing = true;
                         self.sel = from;
@@ -766,9 +754,8 @@ impl State {
                         SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
                         let next = hit.filter(|&to| to != from).and_then(|to| {
                             let action = self.drop_action(from, to, x, y);
-                            let sortable = self.features.on(Drag)
-                                && self.order.pinned(self.ids[from])
-                                    == self.order.pinned(self.ids[to]);
+                            let sortable = self.order.pinned(self.ids[from])
+                                == self.order.pinned(self.ids[to]);
                             (action.is_some() || sortable).then_some((to, action))
                         });
                         if next != self.drop_target {
@@ -807,9 +794,8 @@ impl State {
                                 self.manage(action);
                                 self.draw();
                                 return;
-                            } else if self.features.on(Drag)
-                                && self.order.pinned(self.ids[from])
-                                    == self.order.pinned(self.ids[to])
+                            } else if self.order.pinned(self.ids[from])
+                                == self.order.pinned(self.ids[to])
                             {
                                 let id = self.ids[from];
                                 self.order.drag(from, to);
@@ -821,7 +807,7 @@ impl State {
                         self.hover = None;
                         self.previews();
                         self.draw();
-                    } else if hit == Some(from) && self.features.on(Click) {
+                    } else if hit == Some(from) {
                         self.sel = from;
                         self.editing = false;
                         HELD.store(false, SeqCst);
@@ -933,7 +919,7 @@ mod tests {
             right: 3840,
             bottom: 2160,
         };
-        let (scale, cols, rows) = layout::Preferences::default().grid(6, 3840, 2160, 144);
+        let (scale, cols, rows) = layout::grid(6, 3840, 2160, 144);
         let pw = ((cols * 248 + 28) as f32 * scale).round() as i32;
         let ph = ((rows * 180 + 68) as f32 * scale).round() as i32;
         let (x, y) = center_in_work_area(primary, pw, ph);
@@ -970,7 +956,7 @@ mod tests {
         for dpi in [96u32, 120, 144, 192] {
             let sw = primary.right - primary.left;
             let sh = primary.bottom - primary.top;
-            let (scale, cols, rows) = layout::Preferences::default().grid(12, sw, sh, dpi);
+            let (scale, cols, rows) = layout::grid(12, sw, sh, dpi);
             let pw = ((cols * 248 + 28) as f32 * scale).round() as i32;
             let ph = ((rows * 180 + 68) as f32 * scale).round() as i32;
             let (x, y) = center_in_work_area(primary, pw, ph);

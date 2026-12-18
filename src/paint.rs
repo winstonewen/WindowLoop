@@ -1260,9 +1260,7 @@ impl Canvas {
             let (cx, cy, cw, ch) = s.close_rect(i);
             let hot_close =
                 s.hover_close == Some(i) && (s.press_close.is_none() || s.press_close == Some(i));
-            if s.features.on(Close) {
-                self.close_button(cx, cy, cw, ch, sel, hot_close, s.press_close == Some(i));
-            }
+            self.close_button(cx, cy, cw, ch, sel, hot_close, s.press_close == Some(i));
 
             if !s.thumbs.iter().any(|(j, _)| *j == i) {
                 if s.demo {

@@ -1,39 +1,14 @@
 use super::*;
-use crate::layout::{Preferences, LAYOUTS, SIZES};
 use windows_sys::Win32::System::Registry::*;
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u8)]
 pub enum Feature {
-    Switcher,
     Folders,
-    Pins,
-    Promote,
-    Drag,
-    Click,
-    Close,
-    Previews,
     Glass,
-    Wheel,
-    Navigation,
-    MergeDrag,
-    RaiseGroup,
-    NormalFirst,
 }
 const OPTIONS: &[(Feature, &str, &str)] = &[
-    (Switcher, "switcher", "接管 Alt+Tab"),
     (Folders, "folders", "窗口文件夹"),
-    (MergeDrag, "merge_drag", "拖到中央合并窗口"),
-    (RaiseGroup, "raise_group", "切换文件夹时调出全部窗口"),
-    (NormalFirst, "normal_first", "文件夹内普通窗口优先"),
-    (Pins, "pins", "固定窗口"),
-    (Promote, "promote", "最近使用的未固定窗口置前"),
-    (Drag, "drag", "拖动排序"),
-    (Click, "click", "单击切换"),
-    (Close, "close", "窗口关闭按钮"),
-    (Previews, "previews", "实时缩略图"),
     (Glass, "glass", "毛玻璃背景"),
-    (Wheel, "wheel", "鼠标滚轮翻页"),
-    (Navigation, "navigation", "方向键和翻页键"),
 ];
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Features(u32);
@@ -53,12 +28,14 @@ impl Features {
         }
         flags
     }
-    pub fn save(self, prefs: Preferences, path: &std::path::Path) -> std::io::Result<()> {
+    pub fn save(self, path: &std::path::Path) -> std::io::Result<()> {
         let mut text = String::from("[features]\r\n");
         for &(f, key, _) in OPTIONS {
             text.push_str(&format!("{key}={}\r\n", self.on(f) as u8));
         }
-        prefs.save_with(path, &text)
+        let temp = path.with_extension("ini.tmp");
+        std::fs::write(&temp, text)?;
+        std::fs::rename(temp, path)
     }
     pub unsafe fn menu(self, parent: HMENU) {
         let m = CreatePopupMenu();
@@ -75,10 +52,7 @@ impl Features {
 }
 impl State {
     pub fn apply_features(&mut self) {
-        ENABLED.store(self.features.on(Switcher), SeqCst);
-        NAVIGATION.store(self.features.on(Navigation), SeqCst);
         self.order.expand = !self.features.on(Folders);
-        self.order.ignore_pins = !self.features.on(Pins);
         self.order.normalize();
         self.ids = self.order.active();
     }
@@ -88,18 +62,12 @@ impl State {
         };
         let mut next = self.features;
         next.0 ^= 1 << f as u8;
-        if next
-            .save(self.prefs, &self.path.with_extension("ini"))
-            .is_err()
-        {
+        if next.save(&self.path.with_extension("ini")).is_err() {
             notify("无法保存功能开关，请检查定序目录的写入权限。");
             return;
         }
         self.features = next;
         self.apply_features();
-        if self.tray_ready {
-            tray(self, NIM_MODIFY);
-        }
     }
 }
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -184,24 +152,7 @@ pub unsafe fn toggle_startup() {
         ))
     }
 }
-unsafe fn submenu(parent: HMENU, title: &str, base: usize, sel: usize, items: &[String]) {
-    let child = CreatePopupMenu();
-    for (i, item) in items.iter().enumerate() {
-        AppendMenuW(
-            child,
-            MF_STRING | if i == sel { MF_CHECKED } else { 0 },
-            base + i,
-            w(item).as_ptr(),
-        );
-    }
-    AppendMenuW(
-        parent,
-        MF_POPUP,
-        child as usize,
-        w(&format!("{}    {}", title, items[sel])).as_ptr(),
-    );
-}
-pub unsafe fn append(menu: HMENU, p: Preferences, enabled: bool) {
+pub unsafe fn append(menu: HMENU, enabled: bool) {
     AppendMenuW(
         menu,
         MF_STRING | if enabled { MF_CHECKED } else { 0 },
@@ -209,44 +160,9 @@ pub unsafe fn append(menu: HMENU, p: Preferences, enabled: bool) {
         w("开机自动启动").as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    let sizes: Vec<_> = SIZES
-        .iter()
-        .map(|&v| {
-            if v == 100 {
-                "100%（默认）".to_owned()
-            } else {
-                format!("{v}%")
-            }
-        })
-        .collect();
-    submenu(menu, "窗口大小", 100, p.size, &sizes);
-    submenu(
-        menu,
-        "排列方式",
-        200,
-        p.layout,
-        &LAYOUTS.iter().map(|a| a.1.to_string()).collect::<Vec<_>>(),
-    );
-    AppendMenuW(menu, MF_SEPARATOR, 0, null());
 }
-pub unsafe fn add_menu(menu: HMENU, p: Preferences) {
-    append(menu, p, startup_enabled())
-}
-pub unsafe fn apply(s: &mut State, id: usize) {
-    let mut p = s.prefs;
-    match id {
-        100..=199 if id - 100 < SIZES.len() => p.size = id - 100,
-        200..=299 if id - 200 < LAYOUTS.len() => p.layout = id - 200,
-        _ => return,
-    }
-    if p == s.prefs {
-        return;
-    }
-    if s.features.save(p, &s.path.with_extension("ini")).is_err() {
-        notify("窗口设置无法写入，请确认程序所在文件夹可写。");
-        return;
-    }
-    s.prefs = p;
+pub unsafe fn add_menu(menu: HMENU) {
+    append(menu, startup_enabled())
 }
 #[cfg(test)]
 mod tests {
@@ -288,37 +204,40 @@ mod tests {
         }
     }
     #[test]
-    fn flags_survive_layout_changes_and_legacy_ini() {
+    fn flags_survive_legacy_ini() {
         let path =
             std::env::temp_dir().join(format!("WindowLoop-flags-{}.ini", std::process::id()));
+        std::fs::write(
+            &path,
+            "[panel]\r\nsize=150\r\nlayout=five\r\n[features]\r\npins=0\r\ndrag=0\r\nglass=0\r\n",
+        )
+        .unwrap();
+        let legacy = Features::load(&path);
+        assert!(legacy.on(Folders));
+        assert!(!legacy.on(Glass));
         std::fs::write(&path, "[panel]\r\nsize=150\r\nlayout=five\r\n").unwrap();
         let mut flags = Features::load(&path);
-        let prefs = Preferences::load(&path);
-        assert_eq!(prefs.layout, 6);
         for &(f, _, _) in OPTIONS {
             assert!(flags.on(f));
             flags.0 ^= 1 << f as u8;
-            flags.save(prefs, &path).unwrap();
+            flags.save(&path).unwrap();
             assert_eq!(Features::load(&path), flags);
-            assert_eq!(Preferences::load(&path), prefs);
         }
-        flags.save(Preferences::default(), &path).unwrap();
-        assert_eq!(Features::load(&path), flags);
         std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn menu_checks() {
         unsafe {
             let m = CreatePopupMenu();
-            append(m, Preferences { size: 3, layout: 4 }, true);
+            append(m, true);
             assert_ne!(GetMenuState(m, 5, MF_BYCOMMAND) & MF_CHECKED, 0);
-            let sizes = GetSubMenu(m, 2);
-            let grids = GetSubMenu(m, 3);
-            assert_eq!(GetMenuItemCount(sizes), SIZES.len() as i32);
-            assert_eq!(GetMenuItemCount(grids), LAYOUTS.len() as i32);
-            assert_ne!(GetMenuState(sizes, 103, MF_BYCOMMAND) & MF_CHECKED, 0);
-            assert_eq!(GetMenuState(sizes, 102, MF_BYCOMMAND) & MF_CHECKED, 0);
-            assert_ne!(GetMenuState(grids, 204, MF_BYCOMMAND) & MF_CHECKED, 0);
+            let mut flags = Features::default();
+            flags.0 |= 1 << Glass as u8;
+            flags.menu(m);
+            let features = GetSubMenu(m, 2);
+            assert_eq!(GetMenuItemCount(features), 2);
+            assert_ne!(GetMenuState(features, 300, MF_BYCOMMAND) & MF_CHECKED, 0);
+            assert_eq!(GetMenuState(features, 301, MF_BYCOMMAND) & MF_CHECKED, 0);
             DestroyMenu(m);
         }
     }
