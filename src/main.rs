@@ -11,16 +11,18 @@ use windows_sys::Win32::{
     Graphics::{Dwm::*, Gdi::*},
     System::{LibraryLoader::*, Threading::*},
     UI::{
-        Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*,
-        WindowsAndMessaging::*,
+        Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*,
     },
 };
+mod folders;
 mod layout;
 mod order;
 mod paint;
 mod panel;
 mod settings;
+use folders::Action;
 use order::*;
+use settings::{Feature::*, Features};
 include!("app.rs");
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -31,6 +33,7 @@ fn hwnd(id: usize) -> HWND {
 static UI: AtomicUsize = AtomicUsize::new(0);
 static TASKBAR: AtomicUsize = AtomicUsize::new(0);
 static HELD: AtomicBool = AtomicBool::new(false);
+static NAVIGATION: AtomicBool = AtomicBool::new(true);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static EAT_TAB: AtomicBool = AtomicBool::new(false);
 static IN_MODAL: AtomicBool = AtomicBool::new(false);
@@ -50,7 +53,7 @@ unsafe fn send(m: u32, x: usize, y: isize) {
     PostMessageW(hwnd(UI.load(SeqCst)), m, x, y);
 }
 unsafe extern "system" fn keys(code: i32, wp: usize, lp: isize) -> isize {
-    if code == 0 && ENABLED.load(SeqCst) {
+    if code == 0 && ENABLED.load(SeqCst) && !IN_MODAL.load(SeqCst) {
         let k = &*(lp as *const KBDLLHOOKSTRUCT);
         let key = k.vkCode as u16;
         let up = k.flags & LLKHF_UP != 0;
@@ -80,7 +83,9 @@ unsafe extern "system" fn keys(code: i32, wp: usize, lp: isize) -> isize {
                         send(FINISH, (key == VK_RETURN) as usize, 0);
                         return 1;
                     }
-                    VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => {
+                    VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT
+                        if NAVIGATION.load(SeqCst) =>
+                    {
                         send(
                             STEP,
                             1,
@@ -232,6 +237,10 @@ struct State {
     path: PathBuf,
     order: Order,
     prefs: layout::Preferences,
+    features: Features,
+    actions: Vec<(String, Action)>,
+    menu_page: usize,
+    menu_hover: Option<usize>,
     items: Vec<Item>,
     ids: Vec<usize>,
     sel: usize,
@@ -240,6 +249,7 @@ struct State {
     menu_at: Option<usize>,
     press: Option<(usize, i32, i32)>,
     drag: bool,
+    drop_target: Option<(usize, Option<Action>)>,
     cols: i32,
     rows: i32,
     scale: f32,
@@ -257,8 +267,9 @@ struct State {
     icon: usize,
     tray_ready: bool,
     bg_blur: Vec<u32>,
-    bg_blur_size: (i32, i32),
+    backdrop: std::cell::RefCell<Vec<u32>>,
     menu_origin: (i32, i32),
     demo: bool,
     pending: Option<(usize, usize, u32, u8)>,
+    restoring: Option<panel::FolderRestore>,
 }

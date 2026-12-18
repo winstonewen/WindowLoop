@@ -40,7 +40,9 @@ fn blend_over(dst: u32, r: u8, g: u8, b: u8, a: u8) -> u32 {
 
 #[inline]
 fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
-    (a as f32 + (b as f32 - a as f32) * t).clamp(0.0, 255.0).round() as u8
+    (a as f32 + (b as f32 - a as f32) * t)
+        .clamp(0.0, 255.0)
+        .round() as u8
 }
 
 #[inline]
@@ -160,6 +162,61 @@ pub fn box_blur_3pass(pixels: &mut [u32], w: usize, h: usize, radius: usize) {
     }
 }
 
+// Source-over for two premultiplied BGRA pixels. The paired channels
+// fit in 16 bits through the rounded division by 255.
+#[inline]
+fn composite(dst: u32, src: u32) -> u32 {
+    const MASK: u32 = 0x00ff00ff;
+    let inv = 255 - (src >> 24);
+    let attenuate = |v: u32| {
+        let x = (v & MASK) * inv + 0x00800080;
+        ((x + ((x >> 8) & MASK)) >> 8) & MASK
+    };
+    src + (attenuate(dst) | (attenuate(dst >> 8) << 8))
+}
+
+fn sample_step(scale: f32) -> i32 {
+    (14.0 * scale).round().clamp(6.0, 28.0) as i32 / 4
+}
+
+// Interpolate premultiplied pixels, two channels per multiplication.
+#[inline]
+fn mix_pixels(a: u32, b: u32, t: u32) -> u32 {
+    const MASK: u32 = 0x00ff00ff;
+    let pair =
+        |a: u32, b: u32| (((a & MASK) * (256 - t) + (b & MASK) * t + 0x00800080) >> 8) & MASK;
+    pair(a, b) | (pair(a >> 8, b >> 8) << 8)
+}
+
+fn expand_glass(src: &[u32], dst: &mut [u32], width: usize, step: usize) {
+    let sw = width.div_ceil(step);
+    let sh = src.len() / sw;
+    let mut rows = [vec![0; width], vec![0; width]];
+    let mut next = 0;
+    for (y, line) in dst.chunks_exact_mut(width).enumerate() {
+        let sy = y / step;
+        let below = (sy + 1).min(sh - 1);
+        while next <= below {
+            let row = &src[next * sw..(next + 1) * sw];
+            for (x, px) in rows[next % 2].iter_mut().enumerate() {
+                let sx = x / step;
+                *px = mix_pixels(
+                    row[sx],
+                    row[(sx + 1).min(sw - 1)],
+                    (x % step * 256 / step) as u32,
+                );
+            }
+            next += 1;
+        }
+        let t = (y % step * 256 / step) as u32;
+        for ((p, &a), &b) in line.iter_mut().zip(&rows[sy % 2]).zip(&rows[below % 2]) {
+            *p = mix_pixels(a, b, t);
+        }
+    }
+}
+
+// The blur removes fine detail. Sample a small surface before doing the six
+// blur passes, then interpolate the tinted result under full-resolution UI.
 pub unsafe fn capture_blurred_backdrop(x: i32, y: i32, w: i32, h: i32, scale: f32) -> Vec<u32> {
     if w <= 0 || h <= 0 {
         return Vec::new();
@@ -168,15 +225,20 @@ pub unsafe fn capture_blurred_backdrop(x: i32, y: i32, w: i32, h: i32, scale: f3
     if screen.is_null() {
         return Vec::new();
     }
-    let (c, bmp, old) = canvas(screen, w, h, scale);
+    let step = sample_step(scale);
+    let sw = (w + step - 1) / step;
+    let sh = (h + step - 1) / step;
+    let (c, bmp, old) = canvas(screen, sw, sh, scale / step as f32);
     let mut out = Vec::new();
     if !c.ptr.is_null() {
-        let ok = BitBlt(c.dc, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT) != 0;
+        SetStretchBltMode(c.dc, HALFTONE);
+        SetBrushOrgEx(c.dc, 0, 0, null_mut());
+        let ok = StretchBlt(c.dc, 0, 0, sw, sh, screen, x, y, w, h, SRCCOPY) != 0;
         GdiFlush();
         if ok {
-            out = std::slice::from_raw_parts(c.ptr, (w * h) as usize).to_vec();
-            let radius = (14.0 * scale).round().clamp(6.0, 28.0) as usize;
-            box_blur_3pass(&mut out, w as usize, h as usize, radius);
+            out = c.buf_mut().to_vec();
+            let radius = (14.0 * scale).round().clamp(6.0, 28.0) / step as f32;
+            box_blur_3pass(&mut out, sw as usize, sh as usize, radius.round() as usize);
         }
     }
     SelectObject(c.dc, old);
@@ -184,20 +246,6 @@ pub unsafe fn capture_blurred_backdrop(x: i32, y: i32, w: i32, h: i32, scale: f3
     DeleteDC(c.dc);
     ReleaseDC(null_mut(), screen);
     out
-}
-
-fn bg_fingerprint(bg: &[u32]) -> u64 {
-    if bg.is_empty() {
-        return 0;
-    }
-    let mut h: u64 = bg.len() as u64;
-    let step = (bg.len() / 16).max(1);
-    let mut i = 0;
-    while i < bg.len() {
-        h = h.wrapping_mul(0x100000001b3).wrapping_add(bg[i] as u64);
-        i += step;
-    }
-    h
 }
 
 impl Canvas {
@@ -210,16 +258,7 @@ impl Canvas {
     unsafe fn buf_mut(&self) -> &mut [u32] {
         std::slice::from_raw_parts_mut(self.ptr, (self.width * self.height) as usize)
     }
-    unsafe fn fill_round_grad(
-        &self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        r: f32,
-        top: Rgba,
-        bot: Rgba,
-    ) {
+    unsafe fn fill_round_grad(&self, x: f32, y: f32, w: f32, h: f32, r: f32, top: Rgba, bot: Rgba) {
         let (lx, ly, lw, lh) = (self.pf(x), self.pf(y), self.pf(w), self.pf(h));
         let rr = self.pf(r).min(lw * 0.5).min(lh * 0.5).max(0.0);
         let cx = lx + lw * 0.5;
@@ -488,9 +527,7 @@ impl Canvas {
                     continue;
                 }
                 let sp = sbuf[srow + sx as usize];
-                let cov = (((sp >> 16) & 255)
-                    .max((sp >> 8) & 255)
-                    .max(sp & 255)) as u8;
+                let cov = (((sp >> 16) & 255).max((sp >> 8) & 255).max(sp & 255)) as u8;
                 if cov > 0 {
                     dst[drow + dx as usize] = blend_over(dst[drow + dx as usize], tr, tg, tb, cov);
                 }
@@ -670,34 +707,19 @@ impl Canvas {
         self.line_aa(cx - d, cy - d, cx + d, cy + d, 1.7, fg);
         self.line_aa(cx + d, cy - d, cx - d, cy + d, 1.7, fg);
     }
-    unsafe fn backdrop(&self, bg_blur: &[u32], menu: bool) {
+    unsafe fn tint(&self, bg_blur: &[u32], menu: bool) {
         let stride = self.width as usize;
         let h = self.height.max(1) as f32;
         let w = self.width.max(1) as f32;
-        let lw = w / self.scale;
-        let lh = h / self.scale;
-        let radius = self.pf(if menu { 11.0 } else { 16.0 }).min(w * 0.5).min(h * 0.5);
-        let cx = w * 0.5;
-        let cy = h * 0.5;
-        let hx = w * 0.5;
-        let hy = h * 0.5;
         let has_bg = bg_blur.len() == (self.width * self.height) as usize;
         let buf = self.buf_mut();
         for py in 0..self.height {
-            let fy = py as f32 + 0.5;
             let ty = py as f32 / h;
             let row = py as usize * stride;
             let top_sheen = (1.0 - ty * 3.8).clamp(0.0, 1.0);
             let top_sheen2 = top_sheen * top_sheen;
             let bot_glow = ((ty - 0.72) / 0.28).clamp(0.0, 1.0);
             for px in 0..self.width {
-                let fx = px as f32 + 0.5;
-                let d = sdf_round_rect(fx, fy, cx, cy, hx, hy, radius);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov <= 0.0 {
-                    buf[row + px as usize] = 0;
-                    continue;
-                }
                 let tx = px as f32 / w;
                 let hx_curve = 1.0 - ((tx - 0.5) * 2.0).powi(2) * 0.45;
                 let sheen = top_sheen2 * hx_curve;
@@ -709,9 +731,13 @@ impl Canvas {
                     .saturating_add((sheen * 6.0) as u8)
                     .saturating_add((bot_glow * 7.0) as u8);
                 let tb = lerp_u8(255, 248, ty);
-                let tint_a = lerp_u8(if menu { 112 } else { 62 }, if menu { 96 } else { 44 }, (ty * 1.15).min(1.0))
-                    .saturating_add((sheen * 26.0) as u8)
-                    .saturating_add((bot_glow * 12.0) as u8);
+                let tint_a = lerp_u8(
+                    if menu { 112 } else { 62 },
+                    if menu { 96 } else { 44 },
+                    (ty * 1.15).min(1.0),
+                )
+                .saturating_add((sheen * 26.0) as u8)
+                .saturating_add((bot_glow * 12.0) as u8);
 
                 if has_bg {
                     let bp = bg_blur[row + px as usize];
@@ -723,11 +749,57 @@ impl Canvas {
                     let or = ((tr as u32 * ta + br as u32 * inv + 127) / 255) as u8;
                     let og = ((tg as u32 * ta + bg as u32 * inv + 127) / 255) as u8;
                     let ob = ((tb as u32 * ta + bb as u32 * inv + 127) / 255) as u8;
-                    let out_a = (238.0 * cov).round() as u8;
-                    buf[row + px as usize] = premul(or, og, ob, out_a);
+                    buf[row + px as usize] = premul(or, og, ob, 238);
                 } else {
-                    let out_a = (tint_a as f32 * cov).round() as u8;
-                    buf[row + px as usize] = premul(tr, tg, tb, out_a);
+                    buf[row + px as usize] = premul(tr, tg, tb, tint_a);
+                }
+            }
+        }
+    }
+    unsafe fn backdrop(&self, bg_blur: &[u32], menu: bool) {
+        let h = self.height.max(1) as f32;
+        let w = self.width.max(1) as f32;
+        let lw = w / self.scale;
+        let lh = h / self.scale;
+        let radius = self
+            .pf(if menu { 11.0 } else { 16.0 })
+            .min(w * 0.5)
+            .min(h * 0.5);
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let hx = w * 0.5;
+        let hy = h * 0.5;
+        let step = if menu { 1 } else { sample_step(self.scale) };
+        let sw = (self.width + step - 1) / step;
+        let sh = (self.height + step - 1) / step;
+        if step == 1 {
+            self.tint(bg_blur, menu);
+        } else {
+            let mut pixels = vec![0; (sw * sh) as usize];
+            let small = Canvas {
+                width: sw,
+                height: sh,
+                ptr: pixels.as_mut_ptr(),
+                scale: self.scale / step as f32,
+                dc: null_mut(),
+            };
+            small.tint(bg_blur, menu);
+            expand_glass(&pixels, self.buf_mut(), self.width as usize, step as usize);
+        }
+        // Only the four corners need rounded-rectangle coverage.
+        let buf = self.buf_mut();
+        let edge = radius.ceil() as i32;
+        for y in 0..edge {
+            for x in 0..edge {
+                let d = sdf_round_rect(x as f32 + 0.5, y as f32 + 0.5, cx, cy, hx, hy, radius);
+                if d > -0.5 {
+                    let t = ((0.5 - d).max(0.0) * 256.0).round() as u32;
+                    for py in [y, self.height - 1 - y] {
+                        for px in [x, self.width - 1 - x] {
+                            let p = &mut buf[(py * self.width + px) as usize];
+                            *p = mix_pixels(0, *p, t);
+                        }
+                    }
                 }
             }
         }
@@ -767,13 +839,290 @@ impl Canvas {
             Rgba(226, 240, 255, 130),
         );
     }
-    unsafe fn body(&self, s: &State) {
-        let bg = if s.bg_blur_size == (self.width, self.height) {
-            s.bg_blur.as_slice()
+    // Cache only the three static card styles. Window titles, icons and
+    // controls remain live, and no desktop pixels are stored in these tiles.
+    unsafe fn card(&self, x: i32, y: i32, sel: bool, hot: bool) {
+        #[derive(Default)]
+        struct Tiles {
+            scale: f32,
+            styles: [Vec<u32>; 3],
+        }
+        thread_local! {
+            static CARDS: std::cell::RefCell<Tiles> = Default::default();
+        }
+        let (left, top) = (self.p(x), self.p(y));
+        let width = self.p(236) + 1;
+        let height = self.p(171) + 1;
+        if left < 0 || top < 0 || left + width > self.width || top + height > self.height {
+            self.card_surface(x as f32, y as f32, sel, hot);
+            return;
+        }
+        CARDS.with(|cell| {
+            let mut tiles = cell.borrow_mut();
+            if tiles.scale != self.scale {
+                *tiles = Tiles {
+                    scale: self.scale,
+                    ..Default::default()
+                };
+            }
+            let pixels = &mut tiles.styles[if sel { 2 } else { hot as usize }];
+            if pixels.is_empty() {
+                pixels.resize((width * height) as usize, 0);
+                let tile = Canvas {
+                    width,
+                    height,
+                    scale: self.scale,
+                    ptr: pixels.as_mut_ptr(),
+                    dc: null_mut(),
+                };
+                tile.card_surface(0.0, 0.0, sel, hot);
+            }
+            let stride = self.width as usize;
+            let dst = &mut self.buf_mut()[(top * self.width + left) as usize..];
+            for (row, src) in dst
+                .chunks_mut(stride)
+                .zip(pixels.chunks_exact(width as usize))
+            {
+                for (d, &p) in row.iter_mut().zip(src) {
+                    *d = composite(*d, p);
+                }
+            }
+        });
+    }
+
+    unsafe fn card_surface(&self, xf: f32, yf: f32, sel: bool, hot: bool) {
+        // Soft ambient glass shadow
+        self.fill_round_grad(
+            xf + 1.0,
+            yf + 3.0,
+            234.0,
+            168.0,
+            16.0,
+            Rgba(16, 30, 56, if sel { 34 } else { 22 }),
+            Rgba(16, 30, 56, if sel { 50 } else { 30 }),
+        );
+        // Frosted Liquid Glass card body (slightly more legible than the clear outer glass tray)
+        let (card_top, card_bot, rim_top, rim_bot, rim_w) = if sel {
+            (
+                Rgba(240, 248, 255, 198),
+                Rgba(212, 232, 255, 174),
+                Rgba(22, 128, 252, 242),
+                Rgba(68, 162, 255, 220),
+                2.2,
+            )
+        } else if hot {
+            (
+                Rgba(255, 255, 255, 172),
+                Rgba(236, 244, 255, 146),
+                Rgba(255, 255, 255, 238),
+                Rgba(136, 192, 255, 180),
+                1.5,
+            )
         } else {
-            &[]
+            (
+                Rgba(255, 255, 255, 138),
+                Rgba(240, 246, 255, 112),
+                Rgba(255, 255, 255, 218),
+                Rgba(255, 255, 255, 108),
+                1.15,
+            )
         };
-        self.backdrop_cached(s.width, s.height, bg, false);
+        self.fill_round_grad(xf, yf, 236.0, 168.0, 16.0, card_top, card_bot);
+        // Delicate top-edge specular sheen inside card
+        self.fill_round_grad(
+            xf + 2.0,
+            yf + 1.5,
+            232.0,
+            24.0,
+            14.0,
+            Rgba(255, 255, 255, if sel { 112 } else { 82 }),
+            Rgba(255, 255, 255, 0),
+        );
+        // Specular rim border
+        self.stroke_round_grad(xf, yf, 236.0, 168.0, 16.0, rim_w, rim_top, rim_bot);
+        // Frosted thumbnail well
+        self.fill_round_grad(
+            xf + 9.0,
+            yf + 40.0,
+            218.0,
+            119.0,
+            10.0,
+            if sel {
+                Rgba(210, 228, 250, 120)
+            } else {
+                Rgba(226, 234, 246, 108)
+            },
+            if sel {
+                Rgba(224, 238, 254, 96)
+            } else {
+                Rgba(236, 242, 252, 86)
+            },
+        );
+        self.stroke_round_grad(
+            xf + 9.0,
+            yf + 40.0,
+            218.0,
+            119.0,
+            10.0,
+            1.0,
+            Rgba(255, 255, 255, 125),
+            Rgba(255, 255, 255, 70),
+        );
+    }
+
+    unsafe fn folder_icon(&self, x: i32, y: i32) {
+        let (x, y) = (x as f32, y as f32);
+        self.fill_round_grad(
+            x,
+            y + 2.,
+            10.,
+            7.,
+            2.,
+            Rgba(255, 194, 72, 255),
+            Rgba(231, 142, 22, 255),
+        );
+        self.fill_round_grad(
+            x,
+            y + 5.,
+            21.,
+            13.,
+            3.,
+            Rgba(255, 221, 113, 255),
+            Rgba(251, 168, 36, 255),
+        );
+        self.stroke_round_grad(
+            x,
+            y + 5.,
+            21.,
+            13.,
+            3.,
+            1.,
+            Rgba(255, 244, 193, 255),
+            Rgba(211, 123, 17, 245),
+        );
+    }
+    unsafe fn folder_card(&self, s: &State, i: usize, n: u32, x: i32, y: i32) {
+        let id = s.ids[i];
+        let members = s.order.members(id);
+        self.folder_icon(x + 13, y + 11);
+        let title = &s.order.names[&n];
+        self.text(x + 41, y + 7, 132, 27, title, 13, true, 0x142238, 0);
+        if s.order.pinned(id) {
+            self.pin(x + 176, y + 13, true);
+        }
+        self.fill_round_grad(
+            x as f32 + 196.,
+            y as f32 + 10.,
+            27.,
+            21.,
+            10.,
+            Rgba(255, 255, 255, 200),
+            Rgba(222, 237, 254, 215),
+        );
+        self.text(
+            x + 193,
+            y + 7,
+            33,
+            27,
+            &members.len().to_string(),
+            13,
+            true,
+            0x185b9c,
+            DT_CENTER,
+        );
+        for (j, &member) in members.iter().take(4).enumerate() {
+            let Some(win) = s.items.iter().find(|w| w.id == member) else {
+                continue;
+            };
+            let left = x + 14 + (j % 2) as i32 * 106;
+            let top = y + 45 + (j / 2) as i32 * 55;
+            self.fill_round_grad(
+                left as f32,
+                top as f32,
+                102.,
+                50.,
+                8.,
+                Rgba(255, 255, 255, 185),
+                Rgba(240, 247, 255, 160),
+            );
+            if j == 3 && members.len() > 4 {
+                self.text(
+                    left,
+                    top,
+                    102,
+                    50,
+                    &format!("+{}", members.len() - 3),
+                    16,
+                    true,
+                    0x2c6096,
+                    DT_CENTER,
+                );
+            } else {
+                if !self.draw_icon(left + 40, top + 4, 22, win.icon) {
+                    let color = [
+                        (44, 126, 224),
+                        (20, 145, 123),
+                        (134, 85, 205),
+                        (216, 112, 39),
+                    ][j];
+                    self.fill_round_grad(
+                        (left + 40) as f32,
+                        (top + 4) as f32,
+                        22.,
+                        22.,
+                        6.,
+                        Rgba(color.0, color.1, color.2, 236),
+                        Rgba(color.0, color.1, color.2, 255),
+                    );
+                    self.text(
+                        left + 40,
+                        top + 4,
+                        22,
+                        22,
+                        &win.title.chars().take(1).collect::<String>(),
+                        12,
+                        true,
+                        0xffffff,
+                        DT_CENTER,
+                    );
+                }
+                self.text(
+                    left + 4,
+                    top + 27,
+                    94,
+                    20,
+                    &win.title,
+                    11,
+                    false,
+                    0x234464,
+                    DT_CENTER,
+                );
+            }
+        }
+    }
+    unsafe fn body(&self, s: &State) {
+        let mut cache = s.backdrop.borrow_mut();
+        if cache.len() != (self.width * self.height) as usize {
+            if s.features.on(Glass) {
+                self.backdrop(&s.bg_blur, false);
+            } else {
+                self.buf_mut().fill(0);
+                self.fill_round_grad(
+                    0.,
+                    0.,
+                    s.width as f32,
+                    s.height as f32,
+                    16.,
+                    Rgba(246, 250, 255, 255),
+                    Rgba(224, 235, 249, 255),
+                );
+            }
+            self.title(s.width);
+            cache.clear();
+            cache.extend_from_slice(self.buf_mut());
+        } else {
+            self.buf_mut().copy_from_slice(&cache);
+        }
 
         for i in s.range() {
             let (x, y) = s.xy(i);
@@ -781,59 +1130,60 @@ impl Canvas {
             let sel = s.sel == i;
             let hot = s.hover == Some(i);
 
-            // Soft ambient glass shadow
-            self.fill_round_grad(
-                xf + 1.0,
-                yf + 3.0,
-                234.0,
-                168.0,
-                16.0,
-                Rgba(16, 30, 56, if sel { 34 } else { 22 }),
-                Rgba(16, 30, 56, if sel { 50 } else { 30 }),
-            );
-
-            // Frosted Liquid Glass card body (slightly more legible than the clear outer glass tray)
-            let (card_top, card_bot, rim_top, rim_bot, rim_w) = if sel {
-                (
-                    Rgba(240, 248, 255, 198),
-                    Rgba(212, 232, 255, 174),
-                    Rgba(22, 128, 252, 242),
-                    Rgba(68, 162, 255, 220),
-                    2.2,
-                )
-            } else if hot {
-                (
-                    Rgba(255, 255, 255, 172),
-                    Rgba(236, 244, 255, 146),
-                    Rgba(255, 255, 255, 238),
-                    Rgba(136, 192, 255, 180),
-                    1.5,
-                )
-            } else {
-                (
-                    Rgba(255, 255, 255, 138),
-                    Rgba(240, 246, 255, 112),
-                    Rgba(255, 255, 255, 218),
-                    Rgba(255, 255, 255, 108),
-                    1.15,
-                )
-            };
-            self.fill_round_grad(xf, yf, 236.0, 168.0, 16.0, card_top, card_bot);
-
-            // Delicate top-edge specular sheen inside card
-            self.fill_round_grad(
-                xf + 2.0,
-                yf + 1.5,
-                232.0,
-                24.0,
-                14.0,
-                Rgba(255, 255, 255, if sel { 112 } else { 82 }),
-                Rgba(255, 255, 255, 0),
-            );
-
-            // Specular rim border
-            self.stroke_round_grad(xf, yf, 236.0, 168.0, 16.0, rim_w, rim_top, rim_bot);
-
+            self.card(x, y, sel, hot);
+            if let Some((to, action)) = s.drop_target {
+                if i == to {
+                    let title = match action {
+                        Some(Action::Merge(..)) => "新建文件夹",
+                        Some(Action::Join(..)) => "加入文件夹",
+                        _ => "移动到这里",
+                    };
+                    self.fill_round_grad(
+                        xf + 3.,
+                        yf + 3.,
+                        230.,
+                        162.,
+                        14.,
+                        Rgba(229, 244, 255, 255),
+                        Rgba(182, 217, 255, 255),
+                    );
+                    self.stroke_round_grad(
+                        xf,
+                        yf,
+                        236.,
+                        168.,
+                        16.,
+                        3.,
+                        Rgba(21, 112, 240, 255),
+                        Rgba(54, 145, 252, 255),
+                    );
+                    if action.is_some() {
+                        self.folder_icon(x + 108, y + 40);
+                    }
+                    self.text(x + 7, y + 63, 222, 32, title, 17, true, 0x0b4482, DT_CENTER);
+                    self.text(
+                        x + 7,
+                        y + 97,
+                        222,
+                        25,
+                        match action {
+                            Some(Action::Join(_, n)) => &s.order.names[&n],
+                            Some(Action::Merge(..)) => &s.item(i).title,
+                            _ => "松开鼠标确认",
+                        },
+                        12,
+                        false,
+                        0x265a8d,
+                        DT_CENTER,
+                    );
+                    continue;
+                }
+            }
+            let folder = s.order.folder(s.ids[i]);
+            if folder != 0 {
+                self.folder_card(s, i, folder, x, y);
+                continue;
+            }
             let win = s.item(i);
             let ok = self.draw_icon(x + 13, y + 11, 20, win.icon);
             if !ok {
@@ -853,7 +1203,12 @@ impl Canvas {
                     20.0,
                     6.0,
                     Rgba(r, g, b, 235),
-                    Rgba(r.saturating_sub(18), g.saturating_sub(18), b.saturating_sub(18), 240),
+                    Rgba(
+                        r.saturating_sub(18),
+                        g.saturating_sub(18),
+                        b.saturating_sub(18),
+                        240,
+                    ),
                 );
                 self.text(
                     x + 13,
@@ -903,38 +1258,11 @@ impl Canvas {
                 self.pin(x + 183, y + 12, true);
             }
             let (cx, cy, cw, ch) = s.close_rect(i);
-            let hot_close = s.hover_close == Some(i)
-                && (s.press_close.is_none() || s.press_close == Some(i));
-            self.close_button(cx, cy, cw, ch, sel, hot_close, s.press_close == Some(i));
-
-            // Frosted thumbnail well
-            self.fill_round_grad(
-                xf + 9.0,
-                yf + 40.0,
-                218.0,
-                119.0,
-                10.0,
-                if sel {
-                    Rgba(210, 228, 250, 120)
-                } else {
-                    Rgba(226, 234, 246, 108)
-                },
-                if sel {
-                    Rgba(224, 238, 254, 96)
-                } else {
-                    Rgba(236, 242, 252, 86)
-                },
-            );
-            self.stroke_round_grad(
-                xf + 9.0,
-                yf + 40.0,
-                218.0,
-                119.0,
-                10.0,
-                1.0,
-                Rgba(255, 255, 255, 125),
-                Rgba(255, 255, 255, 70),
-            );
+            let hot_close =
+                s.hover_close == Some(i) && (s.press_close.is_none() || s.press_close == Some(i));
+            if s.features.on(Close) {
+                self.close_button(cx, cy, cw, ch, sel, hot_close, s.press_close == Some(i));
+            }
 
             if !s.thumbs.iter().any(|(j, _)| *j == i) {
                 if s.demo {
@@ -997,102 +1325,61 @@ impl Canvas {
             }
         }
     }
-    unsafe fn backdrop_cached(&self, logical_w: i32, _logical_h: i32, bg_blur: &[u32], menu: bool) {
-        use std::cell::RefCell;
-        struct Cache {
-            key: (i32, i32, u32, bool, u64),
-            pixels: Vec<u32>,
-        }
-        thread_local! {
-            static BACKDROP: RefCell<Option<Cache>> = const { RefCell::new(None) };
-        }
-        let key = (
-            self.width,
-            self.height,
-            self.scale.to_bits(),
-            menu,
-            bg_fingerprint(bg_blur),
-        );
-        let hit = BACKDROP.with(|cell| {
-            if let Some(ref c) = *cell.borrow() {
-                if c.key == key && c.pixels.len() == (self.width * self.height) as usize {
-                    self.buf_mut().copy_from_slice(&c.pixels);
-                    return true;
-                }
-            }
-            false
-        });
-        if hit {
-            return;
-        }
-        self.backdrop(bg_blur, menu);
-        if !menu {
-            let title_w = 84.0;
-            let title_x = (logical_w as f32 - title_w) * 0.5;
-            self.fill_round_grad(
-                title_x,
-                14.0,
-                title_w,
-                28.0,
-                14.0,
-                Rgba(255, 255, 255, 108),
-                Rgba(242, 248, 255, 76),
-            );
-            self.stroke_round_grad(
-                title_x,
-                14.0,
-                title_w,
-                28.0,
-                14.0,
-                1.0,
-                Rgba(255, 255, 255, 168),
-                Rgba(255, 255, 255, 72),
-            );
-            self.text(0, 12, logical_w, 32, "定序", 17, true, 0x0f1b2e, DT_CENTER);
-        }
-        let pixels = self.buf_mut().to_vec();
-        BACKDROP.with(|cell| {
-            *cell.borrow_mut() = Some(Cache { key, pixels });
-        });
-    }
-    unsafe fn menu_body(&self, s: &State) {
-        self.backdrop_cached(168, 48, &[], true);
-        let pinned = s
-            .menu_at
-            .and_then(|i| s.ids.get(i))
-            .map(|&id| s.order.pinned(id))
-            .unwrap_or(false);
+    unsafe fn title(&self, logical_w: i32) {
+        let title_w = 84.0;
+        let title_x = (logical_w as f32 - title_w) * 0.5;
         self.fill_round_grad(
-            5.0,
-            5.0,
-            158.0,
-            38.0,
-            9.0,
-            Rgba(234, 244, 255, 215),
-            Rgba(214, 232, 255, 195),
+            title_x,
+            14.0,
+            title_w,
+            28.0,
+            14.0,
+            Rgba(255, 255, 255, 108),
+            Rgba(242, 248, 255, 76),
         );
         self.stroke_round_grad(
-            5.0,
-            5.0,
-            158.0,
-            38.0,
-            9.0,
+            title_x,
+            14.0,
+            title_w,
+            28.0,
+            14.0,
             1.0,
-            Rgba(255, 255, 255, 225),
-            Rgba(125, 182, 255, 155),
+            Rgba(255, 255, 255, 168),
+            Rgba(255, 255, 255, 72),
         );
-        self.pin(16, 16, true);
-        self.text(
-            43,
-            7,
-            119,
-            34,
-            if pinned { "取消固定" } else { "固定此位置" },
-            14,
-            true,
-            0x144b90,
-            0,
-        );
+        self.text(0, 12, logical_w, 32, "定序", 17, true, 0x0f1b2e, DT_CENTER);
+    }
+    unsafe fn menu_body(&self, s: &State) {
+        self.backdrop(&[], true);
+        for (row, (title, action)) in s.menu_rows().iter().enumerate() {
+            let y = 5 + row as i32 * folders::ROW;
+            let hot = s.menu_hover == Some(row);
+            let bg = if hot {
+                Rgba(202, 228, 255, 255)
+            } else {
+                Rgba(244, 249, 255, 248)
+            };
+            self.fill_round_grad(
+                4.,
+                y as f32,
+                (folders::MENU_W - 8) as f32,
+                (folders::ROW - 1) as f32,
+                7.,
+                bg,
+                bg,
+            );
+            let color = if matches!(action, Action::Dissolve(_)) {
+                0xab3734
+            } else {
+                0x133b68
+            };
+            match action {
+                Action::Pin(_) => self.pin(13, y + 10, true),
+                Action::Create(_) | Action::Join(_, _) => self.folder_icon(11, y + 8),
+                _ => {}
+            }
+            self.text(38, y, 174, folders::ROW, title, 13, true, color, 0);
+        }
     }
 }
 
@@ -1127,7 +1414,11 @@ pub unsafe fn render(s: &State, menu: bool) {
     if screen.is_null() {
         return;
     }
-    let (a, b) = if menu { (168, 48) } else { (s.width, s.height) };
+    let (a, b) = if menu {
+        (folders::MENU_W, s.menu_height())
+    } else {
+        (s.width, s.height)
+    };
     let (c, bmp, old) = canvas(screen, s.px(a), s.px(b), s.scale);
     if !c.ptr.is_null() {
         if menu {
@@ -1151,7 +1442,8 @@ pub unsafe fn render(s: &State, menu: bool) {
         };
         UpdateLayeredWindow(h, screen, &dst_pt, &sz, c.dc, &src_pt, 0, &bf, ULW_ALPHA);
         if s.demo && !menu {
-            let buf = std::slice::from_raw_parts(c.ptr.cast::<u8>(), (c.width * c.height * 4) as usize);
+            let buf =
+                std::slice::from_raw_parts(c.ptr.cast::<u8>(), (c.width * c.height * 4) as usize);
             let _ = std::fs::write("sample.bgra", buf);
         }
     }
@@ -1187,6 +1479,59 @@ pub unsafe fn app_icon() -> HICON {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_interpolation_handles_partial_and_single_pixel_rows() {
+        let mut out = vec![0; 5 * 4];
+        expand_glass(
+            &[0xff000000, 0xff0000ff, 0xff00ff00, 0xffffffff],
+            &mut out,
+            5,
+            3,
+        );
+        assert_eq!(out[0], 0xff000000);
+        assert_eq!(out[1], 0xff000055);
+        assert_eq!(out[4], 0xff0000ff);
+        assert_eq!(out[5], 0xff005500);
+        assert_eq!(out[19], 0xffffffff);
+        expand_glass(&[0x80704020], &mut out, 5, 7);
+        assert_eq!(out, [0x80704020; 20]);
+    }
+
+    #[test]
+    fn cached_card_blending_matches_source_over() {
+        for a in 0..=255 {
+            for dst in [0, 0x80553108, 0xff102345, 0xffffffff] {
+                let src = premul(248, 132, 22, a);
+                assert_eq!(composite(dst, src), blend_over(dst, 248, 132, 22, a));
+            }
+        }
+    }
+
+    #[test]
+    fn card_cache_respects_scale_and_selection() {
+        for scale in [1.0, 2.25, 1.0] {
+            let mut pixels = vec![0u32; 600 * 420];
+            let c = Canvas {
+                dc: null_mut(),
+                scale,
+                ptr: pixels.as_mut_ptr(),
+                width: 600,
+                height: 420,
+            };
+            let mut colors = vec![];
+            for (sel, hot) in [(false, false), (false, true), (true, false), (false, false)] {
+                pixels.fill(0);
+                unsafe { c.card(4, 4, sel, hot) };
+                colors.push(pixels[(c.p(100) * 600 + c.p(118)) as usize]);
+                assert_eq!(pixels[0], 0);
+                assert_eq!(pixels[(c.p(180) * 600 + c.p(118)) as usize], 0);
+            }
+            assert_ne!(colors[0], colors[1]);
+            assert_ne!(colors[1], colors[2]);
+            assert_eq!(colors[0], colors[3]);
+        }
+    }
 
     #[test]
     fn fast_fill_and_stroke_round_grad() {
@@ -1253,32 +1598,40 @@ mod tests {
             // Fallback backdrop without capture must stay translucent (~40..90)
             assert!(a >= 35 && a <= 95, "unexpected center alpha: {a}");
             // Premultiplied RGB channels must not exceed alpha
-            assert!(r <= a && g <= a && b <= a, "non-premultiplied pixel: ({r},{g},{b},{a})");
+            assert!(
+                r <= a && g <= a && b <= a,
+                "non-premultiplied pixel: ({r},{g},{b},{a})"
+            );
         }
     }
 
     #[test]
     fn liquid_glass_blurs_and_shows_background_stripes() {
-        let (w, h) = (300usize, 200usize);
+        let step = sample_step(1.0) as usize;
+        let (w, h) = (300usize.div_ceil(step), 200usize.div_ceil(step));
         let mut bg = vec![0u32; w * h];
         for y in 0..h {
             for x in 0..w {
-                bg[y * w + x] = if x < 100 {
+                bg[y * w + x] = if x * step < 100 {
                     0xFFFF_2020 // red stripe
-                } else if x < 200 {
+                } else if x * step < 200 {
                     0xFF20_E040 // green stripe
                 } else {
                     0xFF20_60FF // blue stripe
                 };
             }
         }
-        box_blur_3pass(&mut bg, w, h, 14);
+        box_blur_3pass(&mut bg, w, h, 14 / step);
         // Boundary between red and green (x=100) must be smoothly blended
-        let seam = bg[100 * w + 100];
+        let seam = bg[(100 / step) * w + 100 / step];
         let sr = (seam >> 16) & 255;
         let sg = (seam >> 8) & 255;
-        assert!(sr > 80 && sg > 80, "seam should blend red & green: r={sr}, g={sg}");
+        assert!(
+            sr > 80 && sg > 80,
+            "seam should blend red & green: r={sr}, g={sg}"
+        );
 
+        let (w, h) = (300usize, 200usize);
         let mut pixels = vec![0u32; w * h];
         let c = Canvas {
             dc: null_mut(),

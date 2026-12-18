@@ -27,8 +27,7 @@ unsafe extern "system" fn tray_host_proc(h: HWND, msg: u32, wp: usize, lp: isize
             // Explorer delivers tray notifications via SendNotifyMessageW directly to WndProc.
             // Filter strictly for click events and post distinct TRAY_CLICK to the main loop.
             let ev = (lp & 0xffff) as u32;
-            if matches!(ev, WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU)
-                && !IN_MODAL.load(SeqCst)
+            if matches!(ev, WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU) && !IN_MODAL.load(SeqCst)
             {
                 send(TRAY_CLICK, wp, lp);
             }
@@ -47,16 +46,12 @@ unsafe extern "system" fn tray_host_proc(h: HWND, msg: u32, wp: usize, lp: isize
     }
 }
 const TIMER_TRAY_RETRY: usize = 3;
+const TIMER_FOLDER_RESTORE: usize = 4;
 unsafe fn panel(menu: bool) -> usize {
     let h = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
         w("Loop.Panel.RS").as_ptr(),
-        w(if menu {
-            "定序 Menu"
-        } else {
-            "定序"
-        })
-        .as_ptr(),
+        w(if menu { "定序 Menu" } else { "定序" }).as_ptr(),
         WS_POPUP,
         0,
         0,
@@ -106,7 +101,7 @@ unsafe fn tray(s: &State, op: u32) -> bool {
     n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     n.hIcon = s.icon as HICON;
     let tip = w(if ENABLED.load(SeqCst) {
-        "定序  ·  Alt + Tab 切换，右键固定"
+        "定序  ·  Alt + Tab 切换，右键管理"
     } else {
         "定序  ·  已暂停"
     });
@@ -133,9 +128,12 @@ unsafe fn tray_menu(s: &mut State) {
         })
         .as_ptr(),
     );
+    s.features.menu(menu);
+    s.update(scan());
+    let actions = s.folder_menu(menu);
     settings::add_menu(menu, s.prefs);
     AppendMenuW(menu, MF_STRING, 2, w("操作说明").as_ptr());
-    AppendMenuW(menu, MF_STRING, 3, w("清除全部固定与排序…").as_ptr());
+    AppendMenuW(menu, MF_STRING, 3, w("清除固定与排序…").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, 4, w("退出定序").as_ptr());
     let h = hwnd(s.tray_host);
@@ -151,11 +149,21 @@ unsafe fn tray_menu(s: &mut State) {
     );
     DestroyMenu(menu);
     PostMessageW(h, WM_NULL, 0, 0);
-    match result{
-        1=>{ENABLED.store(!state,SeqCst);if s.tray_ready{tray(s,NIM_MODIFY);}},
-        2=>notify("按住 Alt，按 Tab 向后选，加 Shift 反向选。\n松开 Alt 切换，Esc 取消，单击可直接切换，点卡片右上角 × 可关闭窗口。\n\n按住 Alt 时，右键卡片可固定或取消固定（固定后排在其他固定窗口之后），拖动可排序。\n切换到未固定窗口时，它会自动排到未固定窗口的最前面。\n整理时松开 Alt 将保留原窗口。多页可用 Page Up / Page Down。\n\n托盘菜单可选开机启动、窗口大小和排列方式。"),
-        3=>if MessageBoxW(null_mut(),w("清除全部顺序和固定记录？不会关闭任何窗口。").as_ptr(),w("定序").as_ptr(),MB_YESNO|MB_DEFBUTTON2)==IDYES{s.order=Order::default();s.persist();},
-        4=>send(QUIT,0,0), 5=>settings::toggle_startup(), 100..=299=>settings::apply(s,result as usize), _=>{}
+    match result {
+        1 => s.toggle_feature(0),
+        2=>notify("按住 Alt，按 Tab 选择，Shift + Tab 反向。松开 Alt 确认，Esc 取消。\n\n把卡片拖到另一张卡片中央可合并，拖到文件夹中央可加入。拖到边缘可排序。右键卡片可固定或分组。选择文件夹可同时恢复其中已打开的窗口。右键文件夹可移出成员或解散。整理时松开 Alt 不会切换。\n\n托盘的「窗口文件夹」可添加、移出成员或重命名。通过「功能开关」独立控制分组、固定、置前、拖动、预览等功能。"),
+        3=>if MessageBoxW(null_mut(),w("清除固定和排序？文件夹及其中的窗口会保留。").as_ptr(),w("定序").as_ptr(),MB_YESNO|MB_DEFBUTTON2)==IDYES{
+            for slot in &mut s.order.slots {slot.pin=false;}
+            s.order.slots.retain(|slot|slot.folder!=0);
+            s.update(scan());
+            s.persist();
+        },
+        4=>send(QUIT,0,0),
+        5=>settings::toggle_startup(),
+        100..=299=>settings::apply(s,result as usize),
+        300..=399=>s.toggle_feature(result as usize-300),
+        n if n>=1000=>if let Some(&action)=actions.get(n as usize-1000){s.manage(action);},
+        _=>{}
     }
     s.in_modal = false;
     IN_MODAL.store(false, SeqCst);
@@ -172,6 +180,14 @@ fn main() {
 unsafe fn run() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let demo = std::env::args().any(|v| v == "--verify");
+    let resume = std::env::args().any(|v| v == "--resume");
+    if resume && !settings::startup_enabled() {
+        return;
+    }
+    // Task Scheduler can start the interactive switcher below normal priority.
+    if resume && GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS {
+        SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+    }
     let name = w("Loop.Panel.RS");
     let existing = FindWindowW(name.as_ptr(), w("定序").as_ptr());
     let existing = if existing.is_null() {
@@ -179,9 +195,18 @@ unsafe fn run() {
     } else {
         existing
     };
-    if !demo && !existing.is_null() {
-        notify("定序已运行。按 Alt + Tab 切换，右键托盘图标可暂停或退出。");
-        return;
+    if !demo {
+        // Keep the handle until process exit. A manual launch and a wake event
+        // can both arrive before the first instance has created its panel.
+        let mutex_name = w(r"Local\WindowLoop.Panel.RS");
+        let instance = CreateMutexW(null(), 0, mutex_name.as_ptr());
+        let duplicate = !instance.is_null() && GetLastError() == ERROR_ALREADY_EXISTS;
+        if duplicate || !existing.is_null() {
+            if !resume {
+                notify("定序已运行。按 Alt + Tab 切换，右键托盘图标可暂停或退出。");
+            }
+            return;
+        }
     }
     let mut c: WNDCLASSW = zeroed();
     c.lpfnWndProc = Some(proc);
@@ -222,6 +247,8 @@ unsafe fn run() {
         verify(&mut s);
         return;
     }
+    s.features = Features::load(&s.path.with_extension("ini"));
+    s.apply_features();
     s.icon = paint::app_icon() as usize;
     let created = RegisterWindowMessageW(w("TaskbarCreated").as_ptr());
     TASKBAR.store(created as usize, SeqCst);
@@ -232,13 +259,15 @@ unsafe fn run() {
     s.update(scan());
     let fg = GetForegroundWindow();
     let root = GetAncestor(fg, GA_ROOTOWNER) as usize;
-    s.last_foreground = if s.ids.contains(&(fg as usize)) {
-        fg as usize
-    } else if s.ids.contains(&root) {
-        root
-    } else {
-        0
-    };
+    s.last_foreground = s
+        .order
+        .leader(if s.items.iter().any(|v| v.id == fg as usize) {
+            fg as usize
+        } else if s.items.iter().any(|v| v.id == root) {
+            root
+        } else {
+            0
+        });
     let fg_hook = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND,
         EVENT_SYSTEM_FOREGROUND,
@@ -273,6 +302,7 @@ unsafe fn run() {
             FINISH => s.finish(m.wParam != 0),
             FOREGROUND => s.on_foreground(hwnd(m.wParam)),
             WM_TIMER if m.wParam == 2 => s.retry_activation(),
+            WM_TIMER if m.wParam == TIMER_FOLDER_RESTORE => s.check_folder_stack(),
             WM_TIMER if m.wParam == TIMER_TRAY_RETRY => {
                 if !s.tray_ready {
                     if tray(&s, NIM_ADD) {
@@ -305,7 +335,7 @@ unsafe fn run() {
                 s.mouse(menu, m.message, x, y);
             }
             WM_MOUSEWHEEL => {
-                if s.shown && s.menu_at.is_none() {
+                if s.shown && s.menu_at.is_none() && s.features.on(Wheel) {
                     s.turn_page(if (m.wParam >> 16) as i16 > 0 { -1 } else { 1 });
                 }
             }
@@ -314,6 +344,8 @@ unsafe fn run() {
                     && GetCapture() != hwnd(s.h)
                 {
                     s.drag = false;
+                    s.drop_target = None;
+                    s.previews();
                     s.press = None;
                     s.press_close = None;
                     s.hover_close = None;
@@ -362,7 +394,7 @@ unsafe fn verify(s: &mut State) {
     let count = scan().len();
     s.order = Order::default();
     s.update(
-        ["浏览器", "日历", "工作笔记", "文件夹", "照片", "音乐"]
+        ["浏览器", "日历", "工作笔记", "项目资料", "照片", "音乐"]
             .into_iter()
             .enumerate()
             .map(|(i, name)| Item {
@@ -395,9 +427,9 @@ unsafe fn verify(s: &mut State) {
     s.mouse(true, WM_LBUTTONDOWN, 30, 20);
     assert!(s.order.pinned(1));
     s.mouse(false, WM_LBUTTONDOWN, 310, 112);
-    s.mouse(false, WM_MOUSEMOVE, 560, 120);
+    s.mouse(false, WM_MOUSEMOVE, 520, 120);
+    s.mouse(false, WM_LBUTTONUP, 520, 120);
     assert_eq!(s.ids, [1, 3, 2, 4, 5, 6]);
-    s.mouse(false, WM_LBUTTONUP, 560, 120);
     s.sel = 1;
     s.hover = None;
     let t0 = std::time::Instant::now();
@@ -435,10 +467,36 @@ unsafe fn verify(s: &mut State) {
     s.editing = true;
     s.press = Some((1, 310, 110));
     s.turn_page(1);
-    assert_eq!(s.ids, [1, 2, 4, 5, 3, 6]);
     assert_eq!(s.sel, 4);
+    s.mouse(false, WM_LBUTTONUP, 272, 110);
+    assert_eq!(s.ids, [1, 2, 4, 5, 3, 6]);
     s.finish(false);
     s.rows = 2;
+    s.shown = true;
+    s.sel = 0;
+    s.mouse(false, WM_LBUTTONDOWN, 318, 113);
+    s.mouse(false, WM_MOUSEMOVE, 634, 140);
+    assert_eq!(s.drop_target, Some((2, Some(Action::Merge(2, 4)))));
+    assert!(s.order.names.is_empty());
+    s.mouse(false, WM_LBUTTONUP, 634, 140);
+    assert_eq!(s.ids, [1, 4, 5, 3, 6]);
+    assert_eq!(s.order.members(4), [4, 2]);
+    assert_eq!(s.hit_close(480, 74), None);
+    s.mouse(false, WM_LBUTTONDOWN, 620, 113);
+    s.mouse(false, WM_MOUSEMOVE, 380, 140);
+    s.mouse(false, WM_LBUTTONUP, 380, 140);
+    assert_eq!(s.order.members(4), [4, 2, 5]);
+    assert_eq!(s.ids, [1, 4, 3, 6]);
+    s.draw();
+    let _ = std::fs::copy("sample.bgra", "folder.bgra");
+    s.mouse(false, WM_RBUTTONDOWN, 380, 140);
+    s.mouse(true, WM_LBUTTONDOWN, 64, 5 + 3 * folders::ROW + 10);
+    assert_eq!(s.order.members(4), [4, 5]);
+    s.mouse(false, WM_RBUTTONDOWN, 380, 140);
+    s.mouse(true, WM_LBUTTONDOWN, 64, 5 + folders::ROW + 10);
+    assert!(s.order.names.is_empty());
+    assert_eq!(s.ids.len(), 6);
+    s.finish(false);
     s.changed = false;
     s.demo = false;
     s.order = Order::default();
@@ -461,7 +519,7 @@ unsafe fn verify(s: &mut State) {
     std::fs::write(
         "verify.txt",
         format!(
-            "ok: scan={} right-click pin, drag, Alt release panel + context, DWM={previews}, layered={layered}, frame_ms=({frame_cold_ms:.2},{frame_warm_ms:.2})",
+            "ok: scan={} pin, edge sort, merge, join, remove, dissolve, Alt release panel + context, DWM={previews}, layered={layered}, frame_ms=({frame_cold_ms:.2},{frame_warm_ms:.2})",
             count
         ),
     )
@@ -507,7 +565,10 @@ mod app_tests {
             assert_eq!(proc(h, TRAY, 7, WM_MOUSEMOVE as isize), 0);
             assert_eq!(tray_host_proc(h, TRAY, 7, WM_MOUSEMOVE as isize), 0);
             assert_eq!(PeekMessageW(&mut m, h, TRAY, TRAY, PM_REMOVE), 0);
-            assert_eq!(PeekMessageW(&mut m, h, TRAY_CLICK, TRAY_CLICK, PM_REMOVE), 0);
+            assert_eq!(
+                PeekMessageW(&mut m, h, TRAY_CLICK, TRAY_CLICK, PM_REMOVE),
+                0
+            );
 
             // 2. TRAY right/left click on tray_host_proc must post distinct TRAY_CLICK (never TRAY)
             for ev in [WM_RBUTTONUP, WM_LBUTTONUP, WM_CONTEXTMENU] {
@@ -523,12 +584,18 @@ mod app_tests {
             // 3. Dispatching TRAY_CLICK to proc/tray_host_proc must NOT re-post anything
             assert_eq!(proc(h, TRAY_CLICK, 7, WM_RBUTTONUP as isize), 0);
             assert_eq!(tray_host_proc(h, TRAY_CLICK, 7, WM_RBUTTONUP as isize), 0);
-            assert_eq!(PeekMessageW(&mut m, h, TRAY_CLICK, TRAY_CLICK, PM_REMOVE), 0);
+            assert_eq!(
+                PeekMessageW(&mut m, h, TRAY_CLICK, TRAY_CLICK, PM_REMOVE),
+                0
+            );
 
             // 4. While IN_MODAL is true, tray clicks are suppressed
             IN_MODAL.store(true, SeqCst);
             assert_eq!(tray_host_proc(h, TRAY, 7, WM_RBUTTONUP as isize), 0);
-            assert_eq!(PeekMessageW(&mut m, h, TRAY_CLICK, TRAY_CLICK, PM_REMOVE), 0);
+            assert_eq!(
+                PeekMessageW(&mut m, h, TRAY_CLICK, TRAY_CLICK, PM_REMOVE),
+                0
+            );
             IN_MODAL.store(false, SeqCst);
 
             // 5. TASKBAR delivered to proc / tray_host_proc must post TASKBAR_RECREATED (distinct ID)

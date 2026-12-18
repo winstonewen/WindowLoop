@@ -44,12 +44,16 @@ impl Preferences {
         }
         p
     }
+    #[cfg(test)]
     pub fn save(self, path: &Path) -> io::Result<()> {
+        self.save_with(path, "")
+    }
+    pub fn save_with(self, path: &Path, features: &str) -> io::Result<()> {
         let temp = path.with_extension("ini.tmp");
         fs::write(
             &temp,
             format!(
-                "[panel]\r\nsize={}\r\nlayout={}\r\n",
+                "[panel]\r\nsize={}\r\nlayout={}\r\n{features}",
                 SIZES[self.size], LAYOUTS[self.layout].0
             ),
         )?;

@@ -9,7 +9,7 @@ windows-sys = {version="0.60.2", features=[
 ]}
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 strip = true
 lto = true
 panic = "abort"

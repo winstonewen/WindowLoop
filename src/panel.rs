@@ -1,4 +1,98 @@
 use super::*;
+
+pub struct FolderRestore {
+    members: Vec<(usize, u32)>,
+    started: std::time::Instant,
+}
+
+unsafe extern "system" fn collect_handles(h: HWND, data: isize) -> i32 {
+    if IsWindowVisible(h) != 0 && IsIconic(h) == 0 {
+        (*(data as *mut Vec<usize>)).push(h as usize);
+    }
+    1
+}
+
+fn covers_work_area(rect: RECT, work: RECT) -> bool {
+    // Allow a small rounding error on mixed-DPI displays.
+    rect.left <= work.left + 2
+        && rect.top <= work.top + 2
+        && rect.right >= work.right - 2
+        && rect.bottom >= work.bottom - 2
+}
+
+unsafe fn covers_screen(h: HWND) -> bool {
+    if IsZoomed(h) != 0 {
+        return true;
+    }
+    let mut monitor: MONITORINFO = zeroed();
+    monitor.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut monitor) == 0 {
+        return false;
+    }
+    let mut rect: RECT = zeroed();
+    if IsIconic(h) != 0 {
+        let mut placement: WINDOWPLACEMENT = zeroed();
+        placement.length = size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(h, &mut placement) == 0 {
+            return false;
+        }
+        if placement.flags & WPF_RESTORETOMAXIMIZED != 0 {
+            return true;
+        }
+        // Non-tool windows report their restore rectangle in workspace coordinates.
+        rect = placement.rcNormalPosition;
+        if GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0 {
+            OffsetRect(
+                &mut rect,
+                monitor.rcWork.left - monitor.rcMonitor.left,
+                monitor.rcWork.top - monitor.rcMonitor.top,
+            );
+        }
+    } else if DwmGetWindowAttribute(
+        h,
+        DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+        (&mut rect as *mut RECT).cast(),
+        size_of::<RECT>() as u32,
+    ) != 0
+        && GetWindowRect(h, &mut rect) == 0
+    {
+        return false;
+    }
+    covers_work_area(rect, monitor.rcWork)
+}
+
+unsafe fn position_after(h: HWND, after: HWND) {
+    SetWindowPos(
+        h,
+        after,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
+    );
+}
+
+// HWND_TOP without activation can leave the previous foreground window in
+// front of a group member. Chain members explicitly behind the active window.
+unsafe fn link_members(members: &[usize], visible: &[usize]) {
+    for pair in members.windows(2) {
+        let (prev, next) = (pair[0], pair[1]);
+        if visible.windows(2).any(|w| w == pair) {
+            continue;
+        }
+        let topmost = |id| GetWindowLongPtrW(hwnd(id), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+        if topmost(prev) == topmost(next) {
+            position_after(hwnd(next), hwnd(prev));
+        }
+    }
+}
+
+unsafe fn prioritize_normal(members: &mut [usize]) {
+    // Evaluate each window only once, since its state can change during restore.
+    members.sort_by_cached_key(|&id| covers_screen(hwnd(id)));
+}
+
 impl State {
     pub fn px(&self, n: i32) -> i32 {
         (n as f32 * self.scale).round() as i32
@@ -31,7 +125,13 @@ impl State {
         (l + 206, t + 9, 22, 22)
     }
     pub fn hit_close(&self, x: i32, y: i32) -> Option<usize> {
+        if !self.features.on(Close) {
+            return None;
+        }
         self.range().find(|&i| {
+            if self.order.folder(self.ids[i]) != 0 {
+                return false;
+            }
             let (l, t, w, h) = self.close_rect(i);
             x >= l && x < l + w && y >= t && y < t + h
         })
@@ -82,10 +182,15 @@ impl State {
     pub unsafe fn previews(&mut self) {
         self.clear_thumbs();
         self.shown_page = self.page();
-        if self.demo {
+        if self.demo || !self.features.on(Previews) {
             return;
         }
         for i in self.range() {
+            if self.order.folder(self.ids[i]) != 0
+                || self.drop_target.is_some_and(|(to, _)| i == to)
+            {
+                continue;
+            }
             let mut t = 0;
             if DwmRegisterThumbnail(hwnd(self.h), hwnd(self.ids[i]), &mut t) != 0 {
                 continue;
@@ -122,6 +227,9 @@ impl State {
     }
     unsafe fn dismiss_menu(&mut self) {
         self.menu_at = None;
+        self.actions.clear();
+        self.menu_hover = None;
+        self.menu_page = 0;
         ShowWindow(hwnd(self.menu), SW_HIDE);
     }
     pub unsafe fn reveal(&mut self) {
@@ -130,19 +238,17 @@ impl State {
         }
         let pw = self.px(self.width);
         let ph = self.px(self.height);
-        if !self.demo {
+        if !self.demo && self.features.on(Glass) {
             self.bg_blur =
                 paint::capture_blurred_backdrop(self.origin.0, self.origin.1, pw, ph, self.scale);
-            self.bg_blur_size = if self.bg_blur.len() == (pw.max(0) * ph.max(0)) as usize {
-                (pw, ph)
-            } else {
-                (0, 0)
-            };
-        } else {
-            self.bg_blur.clear();
-            self.bg_blur_size = (0, 0);
+        }
+        if !HELD.load(SeqCst) {
+            return;
         }
         self.draw();
+        if !HELD.load(SeqCst) {
+            return;
+        }
         SetWindowPos(
             hwnd(self.h),
             HWND_TOPMOST,
@@ -153,28 +259,34 @@ impl State {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         self.previews();
+        // After the first frame only the lost-Alt-up watchdog needs polling.
+        SetTimer(hwnd(self.h), 1, 35, None);
     }
     pub unsafe fn next(&mut self, delta: i32) {
         if !self.shown {
             FOCUS_EPOCH.fetch_add(1, SeqCst);
             self.pending = None;
             KillTimer(hwnd(self.h), 2);
+            self.restoring = None;
+            KillTimer(hwnd(self.h), TIMER_FOLDER_RESTORE);
             let fg = GetForegroundWindow();
             self.update(scan());
             if self.ids.is_empty() {
                 return;
             }
             let root = GetAncestor(fg, GA_ROOTOWNER) as usize;
-            let current = if self.ids.contains(&(fg as usize)) {
-                fg as usize
-            } else if self.ids.contains(&root) {
-                root
-            } else {
-                0
-            };
+            let current = self
+                .order
+                .leader(if self.items.iter().any(|w| w.id == fg as usize) {
+                    fg as usize
+                } else if self.items.iter().any(|w| w.id == root) {
+                    root
+                } else {
+                    0
+                });
             if current != 0 && current != self.last_foreground {
                 self.last_foreground = current;
-                if self.order.promote_unpinned(current) {
+                if self.features.on(Promote) && self.order.promote_unpinned(current) {
                     self.ids = self.order.active();
                     self.changed = true;
                 }
@@ -186,7 +298,7 @@ impl State {
             self.hover_close = None;
             self.press_close = None;
             self.editing = false;
-            SetTimer(hwnd(self.h), 1, 35, None);
+            SetTimer(hwnd(self.h), 1, 10, None);
             return;
         }
         self.dismiss_menu();
@@ -198,6 +310,8 @@ impl State {
         if self.press.take().is_some() || self.press_close.take().is_some() {
             ReleaseCapture();
             self.drag = false;
+            self.drop_target = None;
+            self.previews();
         }
         let n = if delta.abs() == 100 {
             self.cols * delta.signum()
@@ -223,23 +337,9 @@ impl State {
         let start = page * self.cap();
         let stop = (start + self.cap()).min(self.ids.len());
         let idx = (start + self.sel % self.cap()).min(stop - 1);
-        if self.drag {
-            if let Some((from, x, y)) = self.press {
-                let from_pin = self.order.pinned(self.ids[from]);
-                let Some(to) = (start..stop)
-                    .filter(|&k| self.order.pinned(self.ids[k]) == from_pin)
-                    .min_by_key(|k| k.abs_diff(idx))
-                else {
-                    return;
-                };
-                self.order.drag(from, to);
-                self.ids = self.order.active();
-                self.sel = to;
-                self.press = Some((to, x, y));
-                self.changed = true;
-            }
-        } else {
-            self.sel = idx;
+        self.sel = idx;
+        self.drop_target = None;
+        if !self.drag {
             self.editing = false;
         }
         self.hover = None;
@@ -247,7 +347,126 @@ impl State {
         self.previews();
         self.draw();
     }
-    unsafe fn activate(&mut self, target: HWND) {
+    unsafe fn activate_card(&mut self, id: usize) {
+        if self.order.folder(id) == 0 || !self.features.on(RaiseGroup) {
+            if IsWindow(hwnd(id)) != 0 {
+                self.activate(hwnd(id), false);
+            }
+            return;
+        }
+        let mut members: Vec<_> = self
+            .order
+            .members(id)
+            .into_iter()
+            .filter(|&member| {
+                inspect_window(hwnd(member)).is_some_and(|live| {
+                    self.items
+                        .iter()
+                        .any(|w| w.id == member && w.key == live.key)
+                })
+            })
+            .collect();
+        if members.len() > 1 && self.features.on(NormalFirst) {
+            prioritize_normal(&mut members);
+        }
+        let Some((&first, others)) = members.split_first() else {
+            return;
+        };
+        for &member in others.iter().rev() {
+            let h = hwnd(member);
+            if IsIconic(h) != 0 {
+                ShowWindowAsync(h, SW_RESTORE);
+            }
+        }
+        self.activate(hwnd(first), !others.is_empty());
+        if others.is_empty() {
+            return;
+        }
+        link_members(&members, &[]);
+        self.restoring = Some(FolderRestore {
+            members: members
+                .iter()
+                .map(|&id| {
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(hwnd(id), &mut pid);
+                    (id, pid)
+                })
+                .collect(),
+            started: std::time::Instant::now(),
+        });
+        if self.h != 0 {
+            SetTimer(hwnd(self.h), TIMER_FOLDER_RESTORE, 65, None);
+        }
+    }
+
+    pub unsafe fn check_folder_stack(&mut self) {
+        let Some(restore) = self.restoring.take() else {
+            return;
+        };
+        if self.h != 0 {
+            KillTimer(hwnd(self.h), TIMER_FOLDER_RESTORE);
+        }
+        let elapsed = restore.started.elapsed().as_millis();
+        if elapsed > 500
+            || self.shown
+            || HELD.load(SeqCst)
+            || !ENABLED.load(SeqCst)
+            || !self.features.on(RaiseGroup)
+            || !self.features.on(Folders)
+        {
+            return;
+        }
+
+        let fg = GetForegroundWindow() as usize;
+        let mut waiting = false;
+        let mut members = Vec::new();
+        for &(id, pid) in &restore.members {
+            let h = hwnd(id);
+            let mut owner = 0;
+            GetWindowThreadProcessId(h, &mut owner);
+            if pid == 0 || pid != owner || IsWindowVisible(h) == 0 {
+                continue;
+            }
+            if IsIconic(h) != 0 {
+                waiting = true;
+            } else {
+                members.push(id);
+            }
+        }
+        if members.contains(&fg) {
+            if self.features.on(NormalFirst) {
+                prioritize_normal(&mut members);
+            }
+            // Check against the entire desktop, not only relative order inside
+            // the folder: an unrelated maximized window can hide the second app.
+            let mut visible: Vec<usize> = Vec::new();
+            EnumWindows(
+                Some(collect_handles),
+                (&mut visible as *mut Vec<usize>) as isize,
+            );
+            if GetForegroundWindow() as usize != fg {
+                return;
+            }
+            if fg != members[0] {
+                position_after(hwnd(members[0]), HWND_TOP);
+                SetForegroundWindow(destination(hwnd(members[0])));
+            }
+            link_members(&members, &visible);
+        } else if !self
+            .pending
+            .is_some_and(|(_, before, _, _)| fg == before || fg == 0)
+        {
+            // A new user selection outside the folder takes precedence.
+            return;
+        }
+        if elapsed < 220 || (waiting && elapsed < 420) {
+            self.restoring = Some(restore);
+            if self.h != 0 {
+                SetTimer(hwnd(self.h), TIMER_FOLDER_RESTORE, 65, None);
+            }
+        }
+    }
+    unsafe fn activate(&mut self, target: HWND, raise: bool) {
         let before = GetForegroundWindow();
         let mut pid = 0;
         GetWindowThreadProcessId(target, &mut pid);
@@ -256,6 +475,10 @@ impl State {
         }
         if IsIconic(target) != 0 {
             ShowWindowAsync(target, SW_RESTORE);
+        }
+        // Foreground activation alone may do nothing if the lead already has focus.
+        if raise {
+            position_after(target, HWND_TOP);
         }
         let dest = destination(target);
         SetForegroundWindow(dest);
@@ -297,7 +520,12 @@ impl State {
         }
     }
     pub unsafe fn on_foreground(&mut self, fg: HWND) {
-        if self.shown || !ENABLED.load(SeqCst) || fg.is_null() || IsWindow(fg) == 0 {
+        if !self.features.on(Promote)
+            || self.shown
+            || !ENABLED.load(SeqCst)
+            || fg.is_null()
+            || IsWindow(fg) == 0
+        {
             return;
         }
         let mut pid = 0;
@@ -306,9 +534,9 @@ impl State {
             return;
         }
         let root = GetAncestor(fg, GA_ROOTOWNER);
-        let target_id = if self.ids.contains(&(fg as usize)) {
+        let target_id = if self.items.iter().any(|w| w.id == fg as usize) {
             fg as usize
-        } else if !root.is_null() && self.ids.contains(&(root as usize)) {
+        } else if !root.is_null() && self.items.iter().any(|w| w.id == root as usize) {
             root as usize
         } else {
             match resolve_window(fg) {
@@ -327,7 +555,7 @@ impl State {
                             .collect::<Vec<_>>(),
                     );
                     self.ids = self.order.active();
-                    if self.ids.contains(&id) {
+                    if self.ids.contains(&self.order.leader(id)) {
                         id
                     } else {
                         return;
@@ -336,6 +564,7 @@ impl State {
                 None => return,
             }
         };
+        let target_id = self.order.leader(target_id);
         if target_id == self.last_foreground {
             return;
         }
@@ -349,6 +578,9 @@ impl State {
         let Some(&target_id) = self.ids.get(i) else {
             return;
         };
+        if !self.features.on(Close) || self.order.folder(target_id) != 0 {
+            return;
+        }
         let selected_id = self.ids.get(self.sel).copied();
         if !self.demo {
             let target = hwnd(target_id);
@@ -390,7 +622,6 @@ impl State {
             return;
         }
         let target_id = self.ids.get(self.sel).copied().unwrap_or(0);
-        let target = hwnd(target_id);
         self.shown = false;
         KillTimer(hwnd(self.h), 1);
         self.dismiss_menu();
@@ -400,20 +631,21 @@ impl State {
         self.hover = None;
         self.hover_close = None;
         self.drag = false;
+        self.drop_target = None;
         if GetCapture() == hwnd(self.h) {
             ReleaseCapture();
         }
         ShowWindow(hwnd(self.h), SW_HIDE);
         self.bg_blur.clear();
-        self.bg_blur_size = (0, 0);
-        if commit && !self.editing && target_id != 0 && (self.demo || IsWindow(target) != 0) {
-            if self.order.promote_unpinned(target_id) {
+        self.backdrop.get_mut().clear();
+        if commit && !self.editing && target_id != 0 {
+            if self.features.on(Promote) && self.order.promote_unpinned(target_id) {
                 self.ids = self.order.active();
                 self.changed = true;
             }
             self.last_foreground = target_id;
             if !self.demo {
-                self.activate(target);
+                self.activate_card(target_id);
             }
         }
         if self.changed {
@@ -421,11 +653,17 @@ impl State {
         }
     }
     pub unsafe fn context(&mut self, i: usize, x: i32, y: i32) {
+        self.actions = self.context_actions(i);
+        if self.actions.is_empty() {
+            return;
+        }
+        self.menu_page = 0;
+        self.menu_hover = None;
         self.menu_at = Some(i);
         self.editing = true;
         self.hover = Some(i);
-        let l = x.clamp(6, self.width - 174);
-        let t = y.clamp(6, self.height - 54);
+        let l = x.clamp(6, self.width - folders::MENU_W - 6);
+        let t = y.clamp(6, self.height - self.menu_height() - 6);
         self.menu_origin = (self.origin.0 + self.px(l), self.origin.1 + self.px(t));
         self.draw();
         paint::render(self, true);
@@ -434,8 +672,8 @@ impl State {
             HWND_TOPMOST,
             self.menu_origin.0,
             self.menu_origin.1,
-            self.px(168),
-            self.px(48),
+            self.px(folders::MENU_W),
+            self.px(self.menu_height()),
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
@@ -444,21 +682,26 @@ impl State {
             return;
         }
         if menu {
+            if self.menu_at.is_none() {
+                return;
+            }
+            let rows = self.menu_rows();
+            let row = (y - 5).div_euclid(folders::ROW) as usize;
+            let hover = (row < rows.len()).then_some(row);
+            if msg == WM_MOUSEMOVE && self.menu_hover != hover {
+                self.menu_hover = hover;
+                paint::render(self, true);
+            }
             if msg == WM_LBUTTONDOWN {
-                if let Some(i) = self.menu_at {
-                    if let Some(&target_id) = self.ids.get(i) {
-                        if self.order.toggle(target_id) {
-                            self.ids = self.order.active();
-                            if let Some(pos) = self.ids.iter().position(|&id| id == target_id) {
-                                self.sel = pos;
-                            }
-                            self.changed = true;
-                            self.persist();
-                            self.hover = None;
-                            self.hover_close = None;
-                            self.previews();
-                        }
+                if let Some(&(_, action)) = rows.get(row) {
+                    if action == Action::More {
+                        self.menu_page =
+                            (self.menu_page + 1) % self.actions.len().div_ceil(folders::PER_PAGE);
+                        self.menu_hover = None;
+                        paint::render(self, true);
+                        return;
                     }
+                    self.manage(action);
                 }
                 self.dismiss_menu();
                 self.draw();
@@ -508,6 +751,11 @@ impl State {
                 }
                 if let Some((from, a, b)) = self.press {
                     if !self.drag && ((x - a).abs() > 5 || (y - b).abs() > 5) {
+                        if !self.features.on(Drag)
+                            && !(self.features.on(Folders) && self.features.on(MergeDrag))
+                        {
+                            return;
+                        }
                         self.drag = true;
                         self.editing = true;
                         self.sel = from;
@@ -516,21 +764,17 @@ impl State {
                     }
                     if self.drag {
                         SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
-                        if let Some(to) = hit {
-                            if to != from
-                                && self.order.pinned(self.ids[to])
-                                    == self.order.pinned(self.ids[from])
-                            {
-                                self.order.drag(from, to);
-                                self.ids = self.order.active();
-                                self.sel = to;
-                                self.press = Some((to, x, y));
-                                self.changed = true;
-                                self.hover = None;
-                                self.hover_close = None;
-                                self.previews();
-                                self.draw();
-                            }
+                        let next = hit.filter(|&to| to != from).and_then(|to| {
+                            let action = self.drop_action(from, to, x, y);
+                            let sortable = self.features.on(Drag)
+                                && self.order.pinned(self.ids[from])
+                                    == self.order.pinned(self.ids[to]);
+                            (action.is_some() || sortable).then_some((to, action))
+                        });
+                        if next != self.drop_target {
+                            self.drop_target = next;
+                            self.previews();
+                            self.draw();
                         }
                         return;
                     }
@@ -557,9 +801,27 @@ impl State {
                     ReleaseCapture();
                     if self.drag {
                         self.drag = false;
-                        self.persist();
+                        self.drop_target = None;
+                        if let Some(to) = hit.filter(|&to| to != from) {
+                            if let Some(action) = self.drop_action(from, to, x, y) {
+                                self.manage(action);
+                                self.draw();
+                                return;
+                            } else if self.features.on(Drag)
+                                && self.order.pinned(self.ids[from])
+                                    == self.order.pinned(self.ids[to])
+                            {
+                                let id = self.ids[from];
+                                self.order.drag(from, to);
+                                self.ids = self.order.active();
+                                self.sel = self.ids.iter().position(|&v| v == id).unwrap_or(0);
+                                self.persist();
+                            }
+                        }
+                        self.hover = None;
+                        self.previews();
                         self.draw();
-                    } else if hit == Some(from) {
+                    } else if hit == Some(from) && self.features.on(Click) {
                         self.sel = from;
                         self.editing = false;
                         HELD.store(false, SeqCst);
@@ -629,6 +891,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_monitor_and_work_area_count_but_snapped_windows_do_not() {
+        let work = RECT {
+            left: -1920,
+            top: 40,
+            right: 0,
+            bottom: 1080,
+        };
+        assert!(covers_work_area(work, work));
+        assert!(covers_work_area(RECT { top: 0, ..work }, work));
+        assert!(covers_work_area(
+            RECT {
+                left: -1919,
+                bottom: 1079,
+                ..work
+            },
+            work
+        ));
+        assert!(!covers_work_area(
+            RECT {
+                right: -960,
+                ..work
+            },
+            work
+        ));
+        assert!(!covers_work_area(
+            RECT {
+                left: 0,
+                right: 1920,
+                ..work
+            },
+            work
+        ));
+    }
+
+    #[test]
     fn center_in_primary_4k_with_right_secondary() {
         let primary = RECT {
             left: 0,
@@ -656,7 +953,10 @@ mod tests {
         };
         let (x, y) = center_in_work_area(primary, 3000, 1600);
         assert_eq!((x, y), (primary.left, primary.top));
-        assert!(x >= 0, "must not spill into negative-coordinate left monitor");
+        assert!(
+            x >= 0,
+            "must not spill into negative-coordinate left monitor"
+        );
     }
 
     #[test]

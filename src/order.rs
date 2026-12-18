@@ -4,43 +4,73 @@ pub struct Slot {
     pub key: String,
     pub id: usize,
     pub pin: bool,
+    pub folder: u32,
 }
 #[derive(Default)]
 pub struct Order {
     pub slots: Vec<Slot>,
+    pub names: std::collections::BTreeMap<u32, String>,
+    pub expand: bool,
+    pub ignore_pins: bool,
 }
 impl Order {
     pub fn load(p: &Path) -> Self {
-        let mut slots = Vec::new();
+        let mut order = Self::default();
         if let Ok(data) = fs::read_to_string(p) {
             for line in data.lines().take(4096) {
                 if let Some((v, k)) = line.split_once('\t') {
-                    if (v == "+" || v == "-") && !k.is_empty() {
-                        slots.push(Slot {
-                            key: k.into(),
-                            id: 0,
+                    if let Some(raw) = v.strip_prefix('@') {
+                        if let Ok(n) = raw.parse::<u32>() {
+                            if n > 0 && !k.trim().is_empty() {
+                                order.names.insert(n, k.to_owned());
+                            }
+                        }
+                    } else if (v == "+" || v == "-") && !k.is_empty() {
+                        let mut fields = k.split('\t');
+                        let key = fields.next().unwrap_or_default();
+                        let folder = fields.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                        let hint = fields.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                        order.slots.push(Slot {
+                            key: key.into(),
+                            folder,
+                            id: hint,
                             pin: v == "+",
                         });
                     }
                 }
             }
         }
-        let mut order = Self { slots };
+        for slot in &mut order.slots {
+            if !order.names.contains_key(&slot.folder) {
+                slot.folder = 0;
+                slot.id = 0;
+            }
+        }
         order.normalize();
         order
     }
     pub fn save(&self, p: &Path) -> io::Result<()> {
         let mut out = String::new();
+        for (n, name) in &self.names {
+            out.push_str(&format!("@{n}\t{name}\n"));
+        }
         for s in &self.slots {
             out.push_str(if s.pin { "+\t" } else { "-\t" });
             out.push_str(&s.key);
+            if s.folder != 0 {
+                // The handle is just a hint for a still-open sibling of the same application.
+                out.push_str(&format!("\t{}\t{}", s.folder, s.id));
+            }
             out.push('\n');
         }
         let tmp = p.with_extension("order.tmp");
         fs::write(&tmp, out)?;
         fs::rename(tmp, p)
     }
-    fn normalize(&mut self) {
+    pub fn normalize(&mut self) {
+        if self.ignore_pins {
+            return;
+        }
         let mut pinned = Vec::with_capacity(self.slots.len());
         let mut unpinned = Vec::with_capacity(self.slots.len());
         for s in self.slots.drain(..) {
@@ -54,12 +84,16 @@ impl Order {
         self.slots = pinned;
     }
     fn pin_end(&self) -> usize {
+        if self.ignore_pins {
+            return 0;
+        }
         self.slots.iter().take_while(|s| s.pin).count()
     }
     // First match still-live handles, then use free slots for restarted applications.
     pub fn sync(&mut self, live: &[(usize, String)]) {
+        let mut matched = std::collections::HashSet::new();
         for s in &mut self.slots {
-            if !live.iter().any(|(id, key)| s.id == *id && *key == s.key) {
+            if !live.iter().any(|(id, key)| s.id == *id && *key == s.key) || !matched.insert(s.id) {
                 s.id = 0
             }
         }
@@ -74,23 +108,132 @@ impl Order {
                     id: *id,
                     key: key.clone(),
                     pin: false,
+                    folder: 0,
                 });
             }
         }
-        self.slots.retain(|s| s.pin || s.id != 0);
+        self.slots.retain(|s| s.pin || s.folder != 0 || s.id != 0);
         self.normalize();
     }
-    pub fn active(&self) -> Vec<usize> {
+    pub fn folder(&self, id: usize) -> u32 {
+        if self.expand || id == 0 {
+            return 0;
+        }
         self.slots
             .iter()
-            .filter(|s| s.id != 0)
+            .find(|s| s.id == id)
+            .map_or(0, |s| s.folder)
+    }
+    pub fn members(&self, id: usize) -> Vec<usize> {
+        let n = self.folder(id);
+        if n == 0 {
+            return vec![id];
+        }
+        self.slots
+            .iter()
+            .filter(|s| s.folder == n && s.id != 0)
+            .map(|s| s.id)
+            .collect()
+    }
+    pub fn leader(&self, id: usize) -> usize {
+        let n = self.folder(id);
+        if n == 0 {
+            return id;
+        }
+        self.slots
+            .iter()
+            .find(|s| s.folder == n && s.id != 0)
+            .map_or(id, |s| s.id)
+    }
+    pub fn create_folder(&mut self, id: usize) -> bool {
+        if id == 0 || !self.slots.iter().any(|s| s.id == id && s.folder == 0) {
+            return false;
+        }
+        let n = (1..).find(|n| !self.names.contains_key(n)).unwrap();
+        self.names.insert(n, format!("文件夹 {n}"));
+        self.join(id, n)
+    }
+    pub fn merge(&mut self, a: usize, b: usize) -> bool {
+        if self.expand
+            || a == b
+            || a == 0
+            || b == 0
+            || !self.slots.iter().any(|s| s.id == a && s.folder == 0)
+            || !self.create_folder(b)
+        {
+            return false;
+        }
+        self.join(a, self.folder(b))
+    }
+    pub fn join(&mut self, id: usize, n: u32) -> bool {
+        if id == 0 || !self.names.contains_key(&n) {
+            return false;
+        }
+        let Some(index) = self.slots.iter().position(|s| s.id == id && s.folder == 0) else {
+            return false;
+        };
+        // Keep the destination in place, respecting the pinned/unpinned boundary.
+        let mut slot = self.slots.remove(index);
+        slot.folder = n;
+        let pos = self
+            .slots
+            .iter()
+            .rposition(|s| s.folder == n && (self.ignore_pins || s.pin == slot.pin))
+            .map_or(index, |i| i + 1);
+        self.slots.insert(pos, slot);
+        true
+    }
+    pub fn remove_member(&mut self, index: usize, n: u32) -> bool {
+        let Some(slot) = self.slots.get_mut(index) else {
+            return false;
+        };
+        if slot.folder != n || n == 0 {
+            return false;
+        }
+        slot.folder = 0;
+        if !self.slots.iter().any(|s| s.folder == n) {
+            self.names.remove(&n);
+        }
+        true
+    }
+    pub fn dissolve(&mut self, n: u32) -> bool {
+        if self.names.remove(&n).is_none() {
+            return false;
+        }
+        for s in &mut self.slots {
+            if s.folder == n {
+                s.folder = 0;
+            }
+        }
+        true
+    }
+    pub fn active(&self) -> Vec<usize> {
+        let mut seen = std::collections::HashSet::new();
+        self.slots
+            .iter()
+            .filter(|s| s.id != 0 && (self.expand || s.folder == 0 || seen.insert(s.folder)))
             .map(|s| s.id)
             .collect()
     }
     pub fn pinned(&self, id: usize) -> bool {
-        self.slots.iter().any(|s| s.id == id && s.pin)
+        !self.ignore_pins && self.slots.iter().any(|s| s.id == id && s.pin)
     }
     pub fn toggle(&mut self, id: usize) -> bool {
+        if self.ignore_pins {
+            return false;
+        }
+        let folder = self.folder(id);
+        if folder != 0 {
+            let pin = !self.pinned(self.leader(id));
+            let (mut group, rest): (Vec<_>, Vec<_>) =
+                self.slots.drain(..).partition(|s| s.folder == folder);
+            for s in &mut group {
+                s.pin = pin;
+            }
+            self.slots = rest;
+            self.slots.splice(self.pin_end()..self.pin_end(), group);
+            return true;
+        }
         let Some(idx) = self.slots.iter().position(|s| s.id == id) else {
             return false;
         };
@@ -102,12 +245,13 @@ impl Order {
         true
     }
     pub fn promote_unpinned(&mut self, id: usize) -> bool {
+        let id = self.leader(id);
         let before: Vec<usize> = self.active();
         self.normalize();
         let Some(idx) = self.slots.iter().position(|s| s.id == id) else {
             return self.active() != before;
         };
-        if self.slots[idx].pin {
+        if self.pinned(id) {
             return self.active() != before;
         }
         let target = self.pin_end();
@@ -122,7 +266,7 @@ impl Order {
         let Some(idx) = self.slots.iter().position(|s| s.id == id) else {
             return false;
         };
-        if self.slots[idx].pin {
+        if self.slots[idx].pin || self.slots[idx].folder != 0 {
             self.slots[idx].id = 0;
         } else {
             self.slots.remove(idx);
@@ -130,31 +274,22 @@ impl Order {
         true
     }
     pub fn drag(&mut self, from: usize, to: usize) {
-        let pos: Vec<_> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| (s.id != 0).then_some(i))
-            .collect();
-        if from >= pos.len() || to >= pos.len() || from == to {
+        let ids = self.active();
+        let (Some(&a), Some(&b)) = (ids.get(from), ids.get(to)) else {
+            return;
+        };
+        if a == b || self.pinned(a) != self.pinned(b) {
             return;
         }
-        let from_pin = self.slots[pos[from]].pin;
-        if self.slots[pos[to]].pin != from_pin {
-            return;
-        }
-        let mut prev = pos[from];
-        for offset in 1..=from.abs_diff(to) {
-            let next = pos[if from < to {
-                from + offset
-            } else {
-                from - offset
-            }];
-            if self.slots[next].pin == from_pin {
-                self.slots.swap(prev, next);
-                prev = next;
-            }
-        }
+        let group = self.folder(a);
+        let pinned = self.pinned(a);
+        let ignore = self.ignore_pins;
+        let (moving, rest): (Vec<_>, Vec<_>) = self.slots.drain(..).partition(|s| {
+            s.id == a || (group != 0 && s.folder == group && (ignore || s.pin == pinned))
+        });
+        self.slots = rest;
+        let at = self.slots.iter().position(|s| s.id == b).unwrap() + usize::from(from < to);
+        self.slots.splice(at..at, moving);
     }
 }
 pub fn first(order: &Order, ids: &[usize], current: usize, direction: i32) -> Option<usize> {
@@ -330,6 +465,62 @@ mod tests {
         o.sync(&live(&[1, 11, 2]));
         o.sync(&live(&[11, 21, 2]));
         assert_eq!(o.active(), [21, 11, 2]);
+    }
+    #[test]
+    fn folder_lifecycle_and_drag() {
+        let mut o = Order::default();
+        o.sync(&live(&[1, 2, 3, 4, 5]));
+        assert!(!o.merge(1, 1));
+        assert!(o.merge(1, 3));
+        let n = o.folder(3);
+        assert_eq!(o.active(), [2, 3, 4, 5]);
+        assert_eq!(o.members(1), [3, 1]);
+        assert!(o.join(5, n));
+        assert!(!o.merge(1, 4));
+        assert!(!o.join(1, n));
+        o.drag(1, 2);
+        assert_eq!(o.active(), [2, 4, 3]);
+        assert_eq!(o.members(5), [3, 1, 5]);
+        o.toggle(3);
+        assert_eq!(o.active(), [3, 2, 4]);
+        assert_eq!(first(&o, &o.active(), o.leader(5), 1), Some(1));
+        o.expand = true;
+        assert_eq!(o.active(), [3, 1, 5, 2, 4]);
+        assert_eq!(o.members(1), [1]);
+        o.expand = false;
+        assert!(o.remove_member(1, n));
+        assert_eq!(o.members(3), [3, 5]);
+        assert_eq!(o.active(), [3, 1, 2, 4]);
+        assert!(o.dissolve(n));
+        assert_eq!(o.active(), [3, 1, 5, 2, 4]);
+        assert!(o.names.is_empty());
+    }
+    #[test]
+    fn folder_siblings_and_reopen() {
+        let p =
+            std::env::temp_dir().join(format!("windowloop-folders-{}.order", std::process::id()));
+        let mut o = Order::default();
+        o.sync(&live(&[1, 11, 2]));
+        o.toggle(2);
+        assert!(o.merge(11, 2));
+        let n = o.folder(2);
+        o.names.insert(n, "工作 资料".into());
+        o.save(&p).unwrap();
+        let mut b = Order::load(&p);
+        std::fs::remove_file(&p).unwrap();
+        b.sync(&live(&[11, 1, 2]));
+        assert_eq!(b.names[&n], "工作 资料");
+        assert_eq!(b.members(11), [2, 11]);
+        assert_eq!(b.folder(1), 0);
+        b.sync(&live(&[1]));
+        assert_eq!(b.active(), [1]);
+        b.sync(&live(&[1, 21, 12]));
+        assert_eq!(b.members(12), [12, 21]);
+        assert!(b.pinned(12));
+        b.ignore_pins = true;
+        assert!(!b.pinned(12));
+        b.ignore_pins = false;
+        assert!(b.pinned(12));
     }
     #[test]
     fn save() {

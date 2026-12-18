@@ -1,6 +1,107 @@
 use super::*;
 use crate::layout::{Preferences, LAYOUTS, SIZES};
 use windows_sys::Win32::System::Registry::*;
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(u8)]
+pub enum Feature {
+    Switcher,
+    Folders,
+    Pins,
+    Promote,
+    Drag,
+    Click,
+    Close,
+    Previews,
+    Glass,
+    Wheel,
+    Navigation,
+    MergeDrag,
+    RaiseGroup,
+    NormalFirst,
+}
+const OPTIONS: &[(Feature, &str, &str)] = &[
+    (Switcher, "switcher", "接管 Alt+Tab"),
+    (Folders, "folders", "窗口文件夹"),
+    (MergeDrag, "merge_drag", "拖到中央合并窗口"),
+    (RaiseGroup, "raise_group", "切换文件夹时调出全部窗口"),
+    (NormalFirst, "normal_first", "文件夹内普通窗口优先"),
+    (Pins, "pins", "固定窗口"),
+    (Promote, "promote", "最近使用的未固定窗口置前"),
+    (Drag, "drag", "拖动排序"),
+    (Click, "click", "单击切换"),
+    (Close, "close", "窗口关闭按钮"),
+    (Previews, "previews", "实时缩略图"),
+    (Glass, "glass", "毛玻璃背景"),
+    (Wheel, "wheel", "鼠标滚轮翻页"),
+    (Navigation, "navigation", "方向键和翻页键"),
+];
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Features(u32);
+impl Features {
+    pub fn on(self, f: Feature) -> bool {
+        self.0 & (1 << f as u8) == 0
+    }
+    pub fn load(path: &std::path::Path) -> Self {
+        let mut flags = Self::default();
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        for line in text.lines() {
+            if let Some((key, "0")) = line.trim().split_once('=') {
+                if let Some(&(f, _, _)) = OPTIONS.iter().find(|(_, name, _)| *name == key) {
+                    flags.0 |= 1 << f as u8;
+                }
+            }
+        }
+        flags
+    }
+    pub fn save(self, prefs: Preferences, path: &std::path::Path) -> std::io::Result<()> {
+        let mut text = String::from("[features]\r\n");
+        for &(f, key, _) in OPTIONS {
+            text.push_str(&format!("{key}={}\r\n", self.on(f) as u8));
+        }
+        prefs.save_with(path, &text)
+    }
+    pub unsafe fn menu(self, parent: HMENU) {
+        let m = CreatePopupMenu();
+        for (i, &(f, _, title)) in OPTIONS.iter().enumerate() {
+            AppendMenuW(
+                m,
+                MF_STRING | if self.on(f) { MF_CHECKED } else { 0 },
+                300 + i,
+                w(title).as_ptr(),
+            );
+        }
+        AppendMenuW(parent, MF_POPUP, m as usize, w("功能开关").as_ptr());
+    }
+}
+impl State {
+    pub fn apply_features(&mut self) {
+        ENABLED.store(self.features.on(Switcher), SeqCst);
+        NAVIGATION.store(self.features.on(Navigation), SeqCst);
+        self.order.expand = !self.features.on(Folders);
+        self.order.ignore_pins = !self.features.on(Pins);
+        self.order.normalize();
+        self.ids = self.order.active();
+    }
+    pub unsafe fn toggle_feature(&mut self, index: usize) {
+        let Some(&(f, _, _)) = OPTIONS.get(index) else {
+            return;
+        };
+        let mut next = self.features;
+        next.0 ^= 1 << f as u8;
+        if next
+            .save(self.prefs, &self.path.with_extension("ini"))
+            .is_err()
+        {
+            notify("无法保存功能开关，请检查定序目录的写入权限。");
+            return;
+        }
+        self.features = next;
+        self.apply_features();
+        if self.tray_ready {
+            tray(self, NIM_MODIFY);
+        }
+    }
+}
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const NAME: &str = "WindowLoop";
 fn command() -> String {
@@ -51,6 +152,14 @@ unsafe fn write_startup(root: HKEY, key: &str, enable: bool) -> Result<(), u32> 
     }
     Ok(())
 }
+unsafe fn startup_matches(root: HKEY, key: &str) -> bool {
+    startup(root, key) == Ok(Some(command()))
+}
+
+pub unsafe fn startup_enabled() -> bool {
+    startup_matches(HKEY_CURRENT_USER, RUN)
+}
+
 pub unsafe fn toggle_startup() {
     let result = startup(HKEY_CURRENT_USER, RUN).and_then(|entry| {
         if let Some(path) = entry {
@@ -121,11 +230,7 @@ pub unsafe fn append(menu: HMENU, p: Preferences, enabled: bool) {
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
 }
 pub unsafe fn add_menu(menu: HMENU, p: Preferences) {
-    append(
-        menu,
-        p,
-        startup(HKEY_CURRENT_USER, RUN) == Ok(Some(command())),
-    )
+    append(menu, p, startup_enabled())
 }
 pub unsafe fn apply(s: &mut State, id: usize) {
     let mut p = s.prefs;
@@ -137,7 +242,7 @@ pub unsafe fn apply(s: &mut State, id: usize) {
     if p == s.prefs {
         return;
     }
-    if p.save(&s.path.with_extension("ini")).is_err() {
+    if s.features.save(p, &s.path.with_extension("ini")).is_err() {
         notify("窗口设置无法写入，请确认程序所在文件夹可写。");
         return;
     }
@@ -165,10 +270,13 @@ mod tests {
             assert_eq!(code, ERROR_SUCCESS);
             RegCloseKey(key);
             let empty = startup(HKEY_CURRENT_USER, &sub);
+            assert!(!startup_matches(HKEY_CURRENT_USER, &sub));
             let a = write_startup(HKEY_CURRENT_USER, &sub, true);
             let on = startup(HKEY_CURRENT_USER, &sub);
+            assert!(startup_matches(HKEY_CURRENT_USER, &sub));
             let b = write_startup(HKEY_CURRENT_USER, &sub, false);
             let off = startup(HKEY_CURRENT_USER, &sub);
+            assert!(!startup_matches(HKEY_CURRENT_USER, &sub));
             assert_eq!(
                 RegDeleteKeyW(HKEY_CURRENT_USER, w(&sub).as_ptr()),
                 ERROR_SUCCESS
@@ -178,6 +286,25 @@ mod tests {
             assert_eq!(on, Ok(Some(command())));
             assert_eq!(off, Ok(None));
         }
+    }
+    #[test]
+    fn flags_survive_layout_changes_and_legacy_ini() {
+        let path =
+            std::env::temp_dir().join(format!("WindowLoop-flags-{}.ini", std::process::id()));
+        std::fs::write(&path, "[panel]\r\nsize=150\r\nlayout=five\r\n").unwrap();
+        let mut flags = Features::load(&path);
+        let prefs = Preferences::load(&path);
+        assert_eq!(prefs.layout, 6);
+        for &(f, _, _) in OPTIONS {
+            assert!(flags.on(f));
+            flags.0 ^= 1 << f as u8;
+            flags.save(prefs, &path).unwrap();
+            assert_eq!(Features::load(&path), flags);
+            assert_eq!(Preferences::load(&path), prefs);
+        }
+        flags.save(Preferences::default(), &path).unwrap();
+        assert_eq!(Features::load(&path), flags);
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn menu_checks() {
