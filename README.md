@@ -6,14 +6,14 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[![Release](https://img.shields.io/github/v/release/winstonwen/WindowLoop?style=flat-square&color=1570f0)](https://github.com/winstonwen/WindowLoop/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/winstonwen/WindowLoop/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/winstonwen/WindowLoop/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/Windows%2011%20%2F%2010-x64-0078D6?style=flat-square&logo=windows)](https://github.com/winstonwen/WindowLoop/releases/latest)
-[![Binary Size](https://img.shields.io/badge/Portable%20Single%20EXE-~485%20KB-2ea44f?style=flat-square)](https://github.com/winstonwen/WindowLoop/releases/latest)
+[![Release](https://img.shields.io/github/v/release/winstonewen/WindowLoop?style=flat-square&color=1570f0)](https://github.com/winstonewen/WindowLoop/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/winstonewen/WindowLoop/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/winstonewen/WindowLoop/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/Windows%2011%20%2F%2010-x64-0078D6?style=flat-square&logo=windows)](https://github.com/winstonewen/WindowLoop/releases/latest)
+[![Binary Size](https://img.shields.io/badge/Portable%20Single%20EXE-~485%20KB-2ea44f?style=flat-square)](https://github.com/winstonewen/WindowLoop/releases/latest)
 [![Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Win32-dea584?style=flat-square&logo=rust)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-[**Download Portable Release**](https://github.com/winstonwen/WindowLoop/releases/latest) · [**Features**](#-features) · [**Window Folders**](#-window-folders) · [**Shortcuts**](#-shortcuts--gestures) · [**Build from Source**](#-build-from-source)
+[**Download Portable Release**](https://github.com/winstonewen/WindowLoop/releases/latest) · [**Features**](#-features) · [**Window Folders**](#-window-folders) · [**Shortcuts**](#-shortcuts--gestures) · [**Build from Source**](#-build-from-source)
 
 <br />
 
@@ -88,7 +88,7 @@ Group related windows (for example, your **IDE + Chat** or **Browser + Notes**) 
 
 ## 🚀 Quick Start
 
-1. Download **`WindowLoop.exe`** (or the portable `.zip`) from [**GitHub Releases**](https://github.com/winstonwen/WindowLoop/releases/latest).
+1. Download **`WindowLoop.exe`** (or the portable `.zip`) from [**GitHub Releases**](https://github.com/winstonewen/WindowLoop/releases/latest).
 2. Double-click `WindowLoop.exe` — a blue dual-window icon appears in your system tray.
 3. Press `Alt + Tab` right away.
 4. *(Optional)* Right-click the tray icon and enable **Launch at Startup** (writes a standard `HKCU\...\Run` entry for the current user only).

@@ -6,14 +6,14 @@
 
 [English](README.md) · **简体中文**
 
-[![Release](https://img.shields.io/github/v/release/winstonwen/WindowLoop?style=flat-square&color=1570f0)](https://github.com/winstonwen/WindowLoop/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/winstonwen/WindowLoop/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/winstonwen/WindowLoop/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/Windows%2011%20%2F%2010-x64-0078D6?style=flat-square&logo=windows)](https://github.com/winstonwen/WindowLoop/releases/latest)
-[![Binary Size](https://img.shields.io/badge/单文件便携版-~485%20KB-2ea44f?style=flat-square)](https://github.com/winstonwen/WindowLoop/releases/latest)
+[![Release](https://img.shields.io/github/v/release/winstonewen/WindowLoop?style=flat-square&color=1570f0)](https://github.com/winstonewen/WindowLoop/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/winstonewen/WindowLoop/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/winstonewen/WindowLoop/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/Windows%2011%20%2F%2010-x64-0078D6?style=flat-square&logo=windows)](https://github.com/winstonewen/WindowLoop/releases/latest)
+[![Binary Size](https://img.shields.io/badge/单文件便携版-~485%20KB-2ea44f?style=flat-square)](https://github.com/winstonewen/WindowLoop/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust%20%2B%20Win32-零依赖-dea584?style=flat-square&logo=rust)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-[**下载最新便携版**](https://github.com/winstonwen/WindowLoop/releases/latest) · [**核心功能**](#-核心功能) · [**窗口文件夹**](#-窗口文件夹) · [**快捷键与手势**](#-快捷键与手势) · [**从源码编译**](#-从源码编译)
+[**下载最新便携版**](https://github.com/winstonewen/WindowLoop/releases/latest) · [**核心功能**](#-核心功能) · [**窗口文件夹**](#-窗口文件夹) · [**快捷键与手势**](#-快捷键与手势) · [**从源码编译**](#-从源码编译)
 
 <br />
 
@@ -88,7 +88,7 @@ Windows 自带的 `Alt+Tab` 每次切换都会打乱窗口顺序，开五六个�
 
 ## 🚀 快速开始
 
-1. 前往 [**GitHub Releases**](https://github.com/winstonwen/WindowLoop/releases/latest) 下载 `WindowLoop.exe`（或便携 `.zip` 压缩包）。
+1. 前往 [**GitHub Releases**](https://github.com/winstonewen/WindowLoop/releases/latest) 下载 `WindowLoop.exe`（或便携 `.zip` 压缩包）。
 2. 双击运行 `WindowLoop.exe`，系统托盘出现蓝色双窗口图标即可开始使用 `Alt+Tab`。
 3. （可选）右键托盘图标勾选 **开机自动启动**（仅写入当前用户的 `HKCU\...\Run` 启动项，不安装系统服务）。
 

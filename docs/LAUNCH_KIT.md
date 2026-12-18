@@ -1,7 +1,6 @@
 # WindowLoop (定序) GitHub 发布与涨 Star 资料包
 
-> 本文件供你发布 GitHub 仓库、填写 Release Notes 与多平台宣发时直接复制使用。  
-> 如你的实际 GitHub 用户名不是 `winstonwen`，推送前全局替换 `winstonwen` 即可。
+> 本文件供你发布 GitHub 仓库、填写 Release Notes 与多平台宣发时直接复制使用。
 
 ---
 
@@ -80,7 +79,7 @@ Ultra-fast (~485 KB) Liquid Glass `Alt+Tab` switcher for Windows 11 written in p
   > - **Liquid Glass UI + DWM Live Thumbnails**: Opens in `<70 ms`, redraws in `~6 ms`, automatically adapts grid size to DPI and window count.
   > - **Offline & Minimal**: Zero telemetry, no installer, no Windows services, auto English/Chinese UI, MIT licensed, CI-built releases with SHA256.
   >
-  > GitHub: https://github.com/winstonwen/WindowLoop
+  > GitHub: https://github.com/winstonewen/WindowLoop
   >
   > Would love feedback on edge cases (multi-monitor setups, always-on-top apps, or games)!
 
@@ -111,7 +110,7 @@ Ultra-fast (~485 KB) Liquid Glass `Alt+Tab` switcher for Windows 11 written in p
   > - **液态玻璃 UI + DWM 实时缩略图**：弹出耗时 `<70ms`，连续重绘 `~6ms`，按系统 DPI 和窗口数自适应卡片大小。
   > - **极简托盘 + 自动中英双语**：托盘只留「功能开关 / 开机自启 / 退出」三项，GitHub Actions 云端自动编译发版并附 SHA256。
   >
-  > 项目地址：https://github.com/winstonwen/WindowLoop  
+  > 项目地址：https://github.com/winstonewen/WindowLoop  
   > MIT 协议开源，欢迎试用提建议，顺手点个 Star 就更好了！
 
 ### 4.4 少数派 / 知乎 / 小红书 / 酷安（图文或 15 秒演示视频）
@@ -127,7 +126,7 @@ Ultra-fast (~485 KB) Liquid Glass `Alt+Tab` switcher for Windows 11 written in p
 
 ## 5. 发布前 60 秒自检清单
 
-- [ ] 确认实际 GitHub 用户名（若非 `winstonwen`，批量替换 `Cargo.toml`、`README.md`、`README.zh-CN.md`、`LICENSE` 及封面图底栏链接）
+- [x] 已确认 GitHub 账号为 `winstonewen`（全部链接、协议与封面图已对齐）
 - [ ] 在 GitHub 仓库 Settings 上传 `docs/assets/social-preview.png`
 - [ ] 填好仓库 About 描述与 10 个 Topics 标签
 - [ ] 推送 `v0.2.0` 标签，确认 Actions 的 CI 与 Release 均变绿，下载一遍 Release 里的 `WindowLoop.exe` 实测
