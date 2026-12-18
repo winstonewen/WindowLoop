@@ -18,7 +18,9 @@ jobs:
 
       - name: Setup Rust toolchain
         shell: pwsh
-        run: rustup show
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component rust-mingw --no-self-update
+          rustup show
 
       - name: Run unit tests
         shell: pwsh
