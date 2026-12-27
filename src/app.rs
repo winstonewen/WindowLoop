@@ -162,6 +162,7 @@ unsafe fn run() {
     i18n::init(&ini_path);
     let demo = std::env::args().any(|v| v == "--verify");
     let resume = std::env::args().any(|v| v == "--resume");
+    let quit_cmd = std::env::args().any(|v| v == "--quit");
     if resume && !settings::startup_enabled() {
         return;
     }
@@ -176,6 +177,16 @@ unsafe fn run() {
     } else {
         existing
     };
+    if quit_cmd {
+        if !existing.is_null() {
+            PostMessageW(existing, WM_CLOSE, 0, 0);
+            let start = std::time::Instant::now();
+            while IsWindow(existing) != 0 && start.elapsed().as_millis() < 2000 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        return;
+    }
     if !demo {
         // Keep the handle until process exit. A manual launch and a wake event
         // can both arrive before the first instance has created its panel.
@@ -183,12 +194,6 @@ unsafe fn run() {
         let instance = CreateMutexW(null(), 0, mutex_name.as_ptr());
         let duplicate = !instance.is_null() && GetLastError() == ERROR_ALREADY_EXISTS;
         if duplicate || !existing.is_null() {
-            if !resume {
-                notify(i18n::tr(
-                    "定序已运行。按 Alt + Tab 切换，右键托盘图标可设置或退出。",
-                    "WindowLoop is already running. Press Alt + Tab to switch, or right-click the tray icon for settings and exit.",
-                ));
-            }
             return;
         }
     }
@@ -307,7 +312,7 @@ unsafe fn run() {
                     KillTimer(hwnd(s.h), 1);
                 } else {
                     s.reveal();
-                    if !down(VK_MENU) {
+                    if ALT_ASYNC_OK.load(SeqCst) && !down(VK_MENU) {
                         HELD.store(false, SeqCst);
                         s.finish(true)
                     }
@@ -628,6 +633,46 @@ mod app_tests {
             let pex = GetWindowLongPtrW(hwnd(ph), GWL_EXSTYLE) as u32;
             assert_ne!(pex & WS_EX_LAYERED, 0);
             DestroyWindow(hwnd(ph));
+
+            // 9. keys() handles Alt+Tab and Shift+Alt+Tab even when GetAsyncKeyState returns 0
+            ENABLED.store(true, SeqCst);
+            IN_MODAL.store(false, SeqCst);
+            HELD.store(false, SeqCst);
+            EAT_TAB.store(false, SeqCst);
+            CTRL_DOWN.store(false, SeqCst);
+            SHIFT_DOWN.store(false, SeqCst);
+            WIN_DOWN.store(false, SeqCst);
+            let mut k: KBDLLHOOKSTRUCT = zeroed();
+            k.vkCode = VK_LSHIFT as u32;
+            k.flags = 0;
+            keys(0, WM_KEYDOWN as usize, (&k as *const KBDLLHOOKSTRUCT) as isize);
+            assert!(SHIFT_DOWN.load(SeqCst));
+            k.vkCode = VK_TAB as u32;
+            k.flags = LLKHF_ALTDOWN;
+            assert_eq!(
+                keys(0, WM_SYSKEYDOWN as usize, (&k as *const KBDLLHOOKSTRUCT) as isize),
+                1
+            );
+            assert!(HELD.load(SeqCst));
+            assert!(!ALT_ASYNC_OK.load(SeqCst));
+            assert_ne!(PeekMessageW(&mut m, h, STEP, STEP, PM_REMOVE), 0);
+            assert_eq!(m.lParam, -1);
+            // Escape cancels even if Alt flag is absent
+            k.vkCode = VK_ESCAPE as u32;
+            k.flags = 0;
+            assert_eq!(
+                keys(0, WM_KEYDOWN as usize, (&k as *const KBDLLHOOKSTRUCT) as isize),
+                1
+            );
+            assert!(!HELD.load(SeqCst));
+            assert_ne!(PeekMessageW(&mut m, h, FINISH, FINISH, PM_REMOVE), 0);
+            assert_eq!(m.wParam, 0);
+            SHIFT_DOWN.store(false, SeqCst);
+            EAT_TAB.store(false, SeqCst);
+
+            // 10. WM_CLOSE on panel triggers graceful QUIT message
+            assert_eq!(proc(h, WM_CLOSE, 0, 0), 0);
+            assert_ne!(PeekMessageW(&mut m, h, QUIT, QUIT, PM_REMOVE), 0);
 
             UI.store(0, SeqCst);
             DestroyWindow(h);

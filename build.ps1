@@ -8,11 +8,14 @@
     跳过单元测试，仅执行 Release 编译与复制。
 .PARAMETER Verify
     构建完成后在临时目录运行 release\WindowLoop.exe --verify 自检并清理临时文件。
+.PARAMETER Restart
+    测试与编译全部通过后，自动通知正在运行的旧版定序优雅退出（--quit）、覆盖 release\WindowLoop.exe 并在交互式桌面上重新启动。
 #>
 [CmdletBinding()]
 param(
     [switch]$SkipTest,
-    [switch]$Verify
+    [switch]$Verify,
+    [switch]$Restart
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,8 +42,28 @@ try {
     cargo build --release --locked
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+    $builtExe = Join-Path $targetDir 'release\WindowLoop.exe'
+
+    if ($Restart) {
+        $running = Get-Process WindowLoop -ErrorAction SilentlyContinue
+        if ($running) {
+            Write-Host '==> Requesting running WindowLoop instance to quit gracefully (--quit)...' -ForegroundColor Cyan
+            Start-Process -FilePath $builtExe -ArgumentList '--quit' -Wait
+            $deadline = (Get-Date).AddSeconds(3)
+            while ((Get-Process WindowLoop -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+                Start-Sleep -Milliseconds 50
+            }
+            $leftover = Get-Process WindowLoop -ErrorAction SilentlyContinue
+            if ($leftover) {
+                Write-Warning 'Running instance did not exit in time; forcing termination.'
+                $leftover | Stop-Process -Force
+                Start-Sleep -Milliseconds 200
+            }
+        }
+    }
+
     New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
-    Copy-Item (Join-Path $targetDir 'release\WindowLoop.exe') $outExe -Force
+    Copy-Item $builtExe $outExe -Force
 
     $info = Get-Item $outExe
     Write-Host "==> Output: $($info.FullName) ($($info.Length) bytes, $($info.LastWriteTime))" -ForegroundColor Green
@@ -51,8 +74,8 @@ try {
         New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
         Push-Location $tmpDir
         try {
-            & $outExe --verify
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $vp = Start-Process -FilePath $outExe -ArgumentList '--verify' -WorkingDirectory $tmpDir -Wait -PassThru
+            if ($vp.ExitCode -ne 0) { exit $vp.ExitCode }
             $verifyTxt = Join-Path $tmpDir 'verify.txt'
             if (Test-Path $verifyTxt) {
                 Get-Content $verifyTxt
@@ -61,6 +84,25 @@ try {
         finally {
             Pop-Location
             Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($Restart) {
+        $desktopName = ''
+        try {
+            Add-Type -TypeDefinition 'using System; using System.Text; using System.Runtime.InteropServices; public static class WlDesk { [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId(); [DllImport("user32.dll")] public static extern IntPtr GetThreadDesktop(uint tid); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool GetUserObjectInformationW(IntPtr hObj, int nIndex, StringBuilder pvInfo, uint nLength, out uint lpnLengthNeeded); public static string Name() { var sb = new StringBuilder(128); uint n; GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), 2, sb, 256, out n); return sb.ToString(); } }' -ErrorAction SilentlyContinue
+            $desktopName = [WlDesk]::Name()
+        } catch {}
+        if ($desktopName -eq 'Default') {
+            Write-Host '==> Relaunching release\WindowLoop.exe on interactive desktop...' -ForegroundColor Cyan
+            Start-Process -FilePath $outExe -WorkingDirectory $releaseDir
+            Start-Sleep -Milliseconds 400
+            $proc = Get-Process WindowLoop -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($proc) {
+                Write-Host "==> Running: PID $($proc.Id)" -ForegroundColor Green
+            }
+        } else {
+            Write-Warning "Current shell is on non-interactive desktop '$desktopName'; please double-click release\WindowLoop.exe manually."
         }
     }
 }

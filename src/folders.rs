@@ -224,11 +224,19 @@ mod tests {
                         if fullscreen { 0 } else { 60 + i * 36 },
                         if fullscreen {
                             GetSystemMetrics(SM_CXSCREEN)
+                        } else if i == 1 {
+                            480
+                        } else if i == 3 {
+                            280
                         } else {
                             320
                         },
                         if fullscreen {
                             GetSystemMetrics(SM_CYSCREEN)
+                        } else if i == 1 {
+                            360
+                        } else if i == 3 {
+                            200
                         } else {
                             240
                         },
@@ -314,7 +322,7 @@ mod tests {
             ShowWindowAsync(hwnd(ids[4]), SW_SHOWNOACTIVATE);
             SetWindowPos(
                 hwnd(ids[4]),
-                hwnd(ids[1]),
+                hwnd(ids[3]),
                 0,
                 0,
                 0,
@@ -340,14 +348,10 @@ mod tests {
             assert!(unchanged);
             assert!(maximized);
             assert_eq!(minimized, [false, false, false, false, true]);
-            assert_eq!(interrupted, [1, 4, 3, 0, 2]);
-            assert_eq!(repaired, [1, 3, 0, 2, 4]);
+            assert_eq!(interrupted, [3, 4, 1, 0, 2]);
+            assert_eq!(repaired, [3, 1, 0, 2, 4]);
             for z in layers {
-                assert_eq!(z.len(), 4);
-                assert!(
-                    z[..2].contains(&1) && z[..2].contains(&3),
-                    "front to back: {z:?}"
-                );
+                assert_eq!(z, [3, 1, 0, 2], "front to back: {z:?}");
             }
         }
     }

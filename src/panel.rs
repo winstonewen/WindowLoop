@@ -20,45 +20,59 @@ fn covers_work_area(rect: RECT, work: RECT) -> bool {
         && rect.bottom >= work.bottom - 2
 }
 
-unsafe fn covers_screen(h: HWND) -> bool {
-    if IsZoomed(h) != 0 {
-        return true;
-    }
+fn rect_area(rect: RECT) -> u64 {
+    (rect.right - rect.left).max(0) as u64 * (rect.bottom - rect.top).max(0) as u64
+}
+
+fn rank_rect(zoomed: bool, rect: Option<RECT>, work: Option<RECT>) -> (bool, u64) {
+    let covers = zoomed
+        || matches!((rect, work), (Some(r), Some(w)) if covers_work_area(r, w));
+    let area = rect.map_or(u64::MAX, rect_area);
+    (covers, area)
+}
+
+unsafe fn window_rank(h: HWND) -> (bool, u64) {
     let mut monitor: MONITORINFO = zeroed();
     monitor.cbSize = size_of::<MONITORINFO>() as u32;
-    if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut monitor) == 0 {
-        return false;
-    }
+    let work = (GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut monitor) != 0)
+        .then_some(monitor.rcWork);
     let mut rect: RECT = zeroed();
-    if IsIconic(h) != 0 {
+    let mut zoomed = IsZoomed(h) != 0;
+    let live_rect = if IsIconic(h) != 0 {
         let mut placement: WINDOWPLACEMENT = zeroed();
         placement.length = size_of::<WINDOWPLACEMENT>() as u32;
-        if GetWindowPlacement(h, &mut placement) == 0 {
-            return false;
-        }
-        if placement.flags & WPF_RESTORETOMAXIMIZED != 0 {
-            return true;
-        }
-        // Non-tool windows report their restore rectangle in workspace coordinates.
-        rect = placement.rcNormalPosition;
-        if GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0 {
-            OffsetRect(
-                &mut rect,
-                monitor.rcWork.left - monitor.rcMonitor.left,
-                monitor.rcWork.top - monitor.rcMonitor.top,
-            );
+        if GetWindowPlacement(h, &mut placement) != 0 {
+            if placement.flags & WPF_RESTORETOMAXIMIZED != 0 {
+                zoomed = true;
+            }
+            // Non-tool windows report their restore rectangle in workspace coordinates.
+            rect = placement.rcNormalPosition;
+            if work.is_some()
+                && (GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0)
+            {
+                OffsetRect(
+                    &mut rect,
+                    monitor.rcWork.left - monitor.rcMonitor.left,
+                    monitor.rcWork.top - monitor.rcMonitor.top,
+                );
+            }
+            Some(rect)
+        } else {
+            None
         }
     } else if DwmGetWindowAttribute(
         h,
         DWMWA_EXTENDED_FRAME_BOUNDS as u32,
         (&mut rect as *mut RECT).cast(),
         size_of::<RECT>() as u32,
-    ) != 0
-        && GetWindowRect(h, &mut rect) == 0
+    ) == 0
+        || GetWindowRect(h, &mut rect) != 0
     {
-        return false;
-    }
-    covers_work_area(rect, monitor.rcWork)
+        Some(rect)
+    } else {
+        None
+    };
+    rank_rect(zoomed, live_rect, work)
 }
 
 unsafe fn position_after(h: HWND, after: HWND) {
@@ -90,7 +104,9 @@ unsafe fn link_members(members: &[usize], visible: &[usize]) {
 
 unsafe fn prioritize_normal(members: &mut [usize]) {
     // Evaluate each window only once, since its state can change during restore.
-    members.sort_by_cached_key(|&id| covers_screen(hwnd(id)));
+    // Smaller normal windows come first, followed by larger normal windows,
+    // and maximized/fullscreen windows last.
+    members.sort_by_cached_key(|&id| window_rank(hwnd(id)));
 }
 
 impl State {
@@ -256,8 +272,13 @@ impl State {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         self.previews();
-        // After the first frame only the lost-Alt-up watchdog needs polling.
-        SetTimer(hwnd(self.h), 1, 35, None);
+        // After the first frame only the lost-Alt-up watchdog needs polling when
+        // GetAsyncKeyState is observable; otherwise rely on the LL keyboard hook.
+        if ALT_ASYNC_OK.load(SeqCst) {
+            SetTimer(hwnd(self.h), 1, 35, None);
+        } else {
+            KillTimer(hwnd(self.h), 1);
+        }
     }
     pub unsafe fn next(&mut self, delta: i32) {
         if !self.shown {
@@ -443,7 +464,7 @@ impl State {
             }
             if fg != members[0] {
                 position_after(hwnd(members[0]), HWND_TOP);
-                SetForegroundWindow(destination(hwnd(members[0])));
+                force_foreground(destination(hwnd(members[0])));
             }
             link_members(&members, &visible);
         } else if !self
@@ -475,7 +496,7 @@ impl State {
             position_after(target, HWND_TOP);
         }
         let dest = destination(target);
-        SetForegroundWindow(dest);
+        force_foreground(dest);
         if GetForegroundWindow() != dest || IsIconic(target) != 0 {
             self.pending = Some((target as usize, before as usize, pid, 0));
             SetTimer(hwnd(self.h), 2, 38, None);
@@ -504,7 +525,7 @@ impl State {
         if IsIconic(t) != 0 {
             ShowWindowAsync(t, SW_RESTORE);
         }
-        SetForegroundWindow(dest);
+        force_foreground(dest);
         if tries == 0 && GetForegroundWindow() != dest {
             focus_on_worker(dest, fg);
         }
@@ -819,6 +840,41 @@ impl State {
         }
     }
 }
+unsafe fn force_foreground(dest: HWND) {
+    SetForegroundWindow(dest);
+    if GetForegroundWindow() == dest {
+        return;
+    }
+    // When ForegroundLockTimeout is active (e.g. right after interacting with a browser),
+    // briefly attach input queues to transfer foreground cleanly to any window (including Qt5).
+    let fg = GetForegroundWindow();
+    if fg.is_null() || IsHungAppWindow(fg) == 0 {
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if fg.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, null_mut())
+        };
+        let dst_tid = GetWindowThreadProcessId(dest, null_mut());
+        let attach_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let attach_dst = dst_tid != 0
+            && dst_tid != cur_tid
+            && dst_tid != fg_tid
+            && AttachThreadInput(cur_tid, dst_tid, 1) != 0;
+        BringWindowToTop(dest);
+        SetForegroundWindow(dest);
+        if attach_dst {
+            AttachThreadInput(cur_tid, dst_tid, 0);
+        }
+        if attach_fg {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+    }
+    if GetForegroundWindow() != dest {
+        SwitchToThisWindow(dest, 1);
+    }
+}
+
 unsafe fn destination(owner: HWND) -> HWND {
     let pop = GetLastActivePopup(owner);
     if IsWindowEnabled(owner) == 0
@@ -909,6 +965,37 @@ mod tests {
             },
             work
         ));
+    }
+
+    #[test]
+    fn rank_orders_smaller_normal_ahead_of_larger_and_maximized() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1400,
+        };
+        let large_normal = RECT {
+            left: 100,
+            top: 80,
+            right: 2100,
+            bottom: 1280,
+        };
+        let small_normal = RECT {
+            left: 300,
+            top: 200,
+            right: 1100,
+            bottom: 850,
+        };
+        let mut items = [
+            ("max", rank_rect(true, Some(small_normal), Some(work))),
+            ("large", rank_rect(false, Some(large_normal), Some(work))),
+            ("full", rank_rect(false, Some(work), Some(work))),
+            ("small", rank_rect(false, Some(small_normal), Some(work))),
+        ];
+        items.sort_by_key(|&(_, r)| r);
+        let order: Vec<_> = items.iter().map(|&(name, _)| name).collect();
+        assert_eq!(order, ["small", "large", "max", "full"]);
     }
 
     #[test]

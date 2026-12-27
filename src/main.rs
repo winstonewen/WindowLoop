@@ -34,6 +34,10 @@ fn hwnd(id: usize) -> HWND {
 static UI: AtomicUsize = AtomicUsize::new(0);
 static TASKBAR: AtomicUsize = AtomicUsize::new(0);
 static HELD: AtomicBool = AtomicBool::new(false);
+static ALT_ASYNC_OK: AtomicBool = AtomicBool::new(true);
+static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
+static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
+static WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static EAT_TAB: AtomicBool = AtomicBool::new(false);
 static IN_MODAL: AtomicBool = AtomicBool::new(false);
@@ -53,52 +57,83 @@ unsafe fn send(m: u32, x: usize, y: isize) {
     PostMessageW(hwnd(UI.load(SeqCst)), m, x, y);
 }
 unsafe extern "system" fn keys(code: i32, wp: usize, lp: isize) -> isize {
-    if code == 0 && ENABLED.load(SeqCst) && !IN_MODAL.load(SeqCst) {
+    if code == 0 && ENABLED.load(SeqCst) {
         let k = &*(lp as *const KBDLLHOOKSTRUCT);
         let key = k.vkCode as u16;
         let up = k.flags & LLKHF_UP != 0;
-        if key == VK_TAB && up && EAT_TAB.swap(false, SeqCst) {
-            return 1;
+        match key {
+            VK_CONTROL | VK_LCONTROL | VK_RCONTROL => CTRL_DOWN.store(!up, SeqCst),
+            VK_SHIFT | VK_LSHIFT | VK_RSHIFT => SHIFT_DOWN.store(!up, SeqCst),
+            VK_LWIN | VK_RWIN => WIN_DOWN.store(!up, SeqCst),
+            _ => {}
         }
-        if !up
-            && key == VK_TAB
-            && k.flags & LLKHF_ALTDOWN != 0
-            && !down(VK_CONTROL)
-            && !down(VK_LWIN)
-            && !down(VK_RWIN)
-        {
-            HELD.store(true, SeqCst);
-            EAT_TAB.store(true, SeqCst);
-            send(STEP, 0, if down(VK_SHIFT) { -1 } else { 1 });
-            return 1;
-        }
-        if HELD.load(SeqCst) {
-            if up && matches!(key, VK_MENU | VK_LMENU | VK_RMENU) {
-                HELD.store(false, SeqCst);
-                send(FINISH, 1, 0);
-            } else if !up {
-                match key {
-                    VK_ESCAPE | VK_RETURN => {
-                        HELD.store(false, SeqCst);
-                        send(FINISH, (key == VK_RETURN) as usize, 0);
-                        return 1;
+        if !IN_MODAL.load(SeqCst) {
+            if key == VK_TAB && up && EAT_TAB.swap(false, SeqCst) {
+                return 1;
+            }
+            if !up && key == VK_TAB && k.flags & LLKHF_ALTDOWN != 0 {
+                // Security/anti-keylogger drivers can zero out GetAsyncKeyState for unsigned
+                // binaries while LLKHF_ALTDOWN still reports Alt accurately.
+                let async_ok = down(VK_MENU);
+                let ctrl = if async_ok {
+                    down(VK_CONTROL)
+                } else {
+                    CTRL_DOWN.load(SeqCst)
+                };
+                let win = if async_ok {
+                    down(VK_LWIN) || down(VK_RWIN)
+                } else {
+                    WIN_DOWN.load(SeqCst)
+                };
+                if !ctrl && !win {
+                    let shift = if async_ok {
+                        down(VK_SHIFT)
+                    } else {
+                        SHIFT_DOWN.load(SeqCst)
+                    };
+                    ALT_ASYNC_OK.store(async_ok, SeqCst);
+                    HELD.store(true, SeqCst);
+                    EAT_TAB.store(true, SeqCst);
+                    send(STEP, 0, if shift { -1 } else { 1 });
+                    return 1;
+                }
+            }
+            if HELD.load(SeqCst) {
+                if up && matches!(key, VK_MENU | VK_LMENU | VK_RMENU) {
+                    HELD.store(false, SeqCst);
+                    send(FINISH, 1, 0);
+                } else if !up {
+                    match key {
+                        VK_ESCAPE | VK_RETURN => {
+                            HELD.store(false, SeqCst);
+                            send(FINISH, (key == VK_RETURN) as usize, 0);
+                            return 1;
+                        }
+                        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT
+                            if k.flags & LLKHF_ALTDOWN != 0 =>
+                        {
+                            send(
+                                STEP,
+                                1,
+                                match key {
+                                    VK_LEFT => -1,
+                                    VK_RIGHT => 1,
+                                    VK_UP => -100,
+                                    VK_PRIOR => -200,
+                                    VK_NEXT => 200,
+                                    _ => 100,
+                                },
+                            );
+                            return 1;
+                        }
+                        _ if !matches!(key, VK_MENU | VK_LMENU | VK_RMENU)
+                            && (k.flags & LLKHF_ALTDOWN == 0) =>
+                        {
+                            HELD.store(false, SeqCst);
+                            send(FINISH, 1, 0);
+                        }
+                        _ => {}
                     }
-                    VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => {
-                        send(
-                            STEP,
-                            1,
-                            match key {
-                                VK_LEFT => -1,
-                                VK_RIGHT => 1,
-                                VK_UP => -100,
-                                VK_PRIOR => -200,
-                                VK_NEXT => 200,
-                                _ => 100,
-                            },
-                        );
-                        return 1;
-                    }
-                    _ => {}
                 }
             }
         }

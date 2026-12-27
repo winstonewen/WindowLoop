@@ -2,6 +2,18 @@
 
 All notable changes to **WindowLoop (定序)** are documented in this file.
 
+## [0.2.1] - 2026-12-27
+
+### Added
+- **Optional Pinned MRU Sorting**: New tray toggle **Auto-Sort Pinned by Recent** (`固定窗口按最近使用排序`, `pin_mru` in `WindowLoop.ini`, off by default) lets pinned windows and pinned folders reorder among themselves by recency while staying ahead of unpinned windows.
+- **Graceful CLI Exit & Build Script Restart**: Added `WindowLoop.exe --quit` to cleanly close a running instance via `WM_CLOSE`, and `-Restart` in `build.ps1`.
+
+### Fixed & Improved
+- **Small-on-Top Folder Z-Order**: Inside window folders, non-maximized windows now automatically stack from smaller to larger ahead of maximized or fullscreen windows so larger windows never cover smaller ones.
+- **Reliable Foreground Handoff**: Added safe `AttachThreadInput` + `BringWindowToTop` + `SwitchToThisWindow` fallback so switching from browsers under strict `ForegroundLockTimeout` reliably raises Qt5/third-party apps (such as WeChat) on the first try.
+- **Security Driver Compatibility**: Automatically falls back to `WH_KEYBOARD_LL` hook state when anti-keylogger drivers zero out `GetAsyncKeyState`, preventing premature window switching while holding `Alt+Tab`.
+- **Silent Single-Instance**: Launching a second copy while WindowLoop is already running now exits silently without showing a popup dialog.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

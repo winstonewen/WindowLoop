@@ -5,24 +5,49 @@ use windows_sys::Win32::System::Registry::*;
 pub enum Feature {
     Folders,
     Glass,
+    PinMru,
 }
-const OPTIONS: &[(Feature, &str, &str, &str)] = &[
-    (Folders, "folders", "窗口文件夹", "Window Folders"),
-    (Glass, "glass", "毛玻璃背景", "Liquid Glass"),
+const OPTIONS: &[(Feature, &str, &str, &str, bool)] = &[
+    (Folders, "folders", "窗口文件夹", "Window Folders", true),
+    (Glass, "glass", "毛玻璃背景", "Liquid Glass", true),
+    (
+        PinMru,
+        "pin_mru",
+        "固定窗口按最近使用排序",
+        "Auto-Sort Pinned by Recent",
+        false,
+    ),
 ];
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Features(u32);
 impl Features {
+    fn default_on(f: Feature) -> bool {
+        OPTIONS
+            .iter()
+            .find(|&&(feat, ..)| feat == f)
+            .is_some_and(|&(.., def)| def)
+    }
     pub fn on(self, f: Feature) -> bool {
-        self.0 & (1 << f as u8) == 0
+        Self::default_on(f) ^ ((self.0 & (1 << f as u8)) != 0)
+    }
+    pub fn set(&mut self, f: Feature, enabled: bool) {
+        if enabled == Self::default_on(f) {
+            self.0 &= !(1 << f as u8);
+        } else {
+            self.0 |= 1 << f as u8;
+        }
     }
     pub fn load(path: &std::path::Path) -> Self {
         let mut flags = Self::default();
         let text = std::fs::read_to_string(path).unwrap_or_default();
         for line in text.lines() {
-            if let Some((key, "0")) = line.trim().split_once('=') {
-                if let Some(&(f, _, _, _)) = OPTIONS.iter().find(|(_, name, _, _)| *name == key) {
-                    flags.0 |= 1 << f as u8;
+            if let Some((key, val)) = line.trim().split_once('=') {
+                if let Some(&(f, ..)) = OPTIONS.iter().find(|(_, name, ..)| *name == key) {
+                    match val.trim() {
+                        "0" => flags.set(f, false),
+                        "1" => flags.set(f, true),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -30,7 +55,7 @@ impl Features {
     }
     pub fn save(self, path: &std::path::Path) -> std::io::Result<()> {
         let mut text = String::from("[features]\r\n");
-        for &(f, key, _, _) in OPTIONS {
+        for &(f, key, ..) in OPTIONS {
             text.push_str(&format!("{key}={}\r\n", self.on(f) as u8));
         }
         let lang_line = i18n::ini_override_line();
@@ -43,7 +68,7 @@ impl Features {
     }
     pub unsafe fn menu(self, parent: HMENU) {
         let m = CreatePopupMenu();
-        for (i, &(f, _, zh, en)) in OPTIONS.iter().enumerate() {
+        for (i, &(f, _, zh, en, _)) in OPTIONS.iter().enumerate() {
             AppendMenuW(
                 m,
                 MF_STRING | if self.on(f) { MF_CHECKED } else { 0 },
@@ -62,11 +87,12 @@ impl Features {
 impl State {
     pub fn apply_features(&mut self) {
         self.order.expand = !self.features.on(Folders);
+        self.order.promote_pinned = self.features.on(PinMru);
         self.order.normalize();
         self.ids = self.order.active();
     }
     pub unsafe fn toggle_feature(&mut self, index: usize) {
-        let Some(&(f, _, _, _)) = OPTIONS.get(index) else {
+        let Some(&(f, ..)) = OPTIONS.get(index) else {
             return;
         };
         let mut next = self.features;
@@ -238,10 +264,11 @@ mod tests {
         let legacy = Features::load(&path);
         assert!(legacy.on(Folders));
         assert!(!legacy.on(Glass));
+        assert!(!legacy.on(PinMru));
         std::fs::write(&path, "[panel]\r\nsize=150\r\nlayout=five\r\n").unwrap();
         let mut flags = Features::load(&path);
-        for &(f, _, _, _) in OPTIONS {
-            assert!(flags.on(f));
+        for &(f, _, _, _, def) in OPTIONS {
+            assert_eq!(flags.on(f), def);
             flags.0 ^= 1 << f as u8;
             flags.save(&path).unwrap();
             assert_eq!(Features::load(&path), flags);
@@ -255,12 +282,14 @@ mod tests {
             append(m, true);
             assert_ne!(GetMenuState(m, 5, MF_BYCOMMAND) & MF_CHECKED, 0);
             let mut flags = Features::default();
-            flags.0 |= 1 << Glass as u8;
+            flags.set(Glass, false);
+            flags.set(PinMru, true);
             flags.menu(m);
             let features = GetSubMenu(m, 2);
-            assert_eq!(GetMenuItemCount(features), 2);
+            assert_eq!(GetMenuItemCount(features), 3);
             assert_ne!(GetMenuState(features, 300, MF_BYCOMMAND) & MF_CHECKED, 0);
             assert_eq!(GetMenuState(features, 301, MF_BYCOMMAND) & MF_CHECKED, 0);
+            assert_ne!(GetMenuState(features, 302, MF_BYCOMMAND) & MF_CHECKED, 0);
             DestroyMenu(m);
         }
     }

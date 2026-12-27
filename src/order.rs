@@ -12,6 +12,7 @@ pub struct Order {
     pub names: std::collections::BTreeMap<u32, String>,
     pub expand: bool,
     pub ignore_pins: bool,
+    pub promote_pinned: bool,
 }
 impl Order {
     pub fn load(p: &Path) -> Self {
@@ -256,16 +257,28 @@ impl Order {
         let Some(idx) = self.slots.iter().position(|s| s.id == id) else {
             return self.active() != before;
         };
-        if self.pinned(id) {
+        let pinned = self.pinned(id);
+        if pinned && !self.promote_pinned {
             return self.active() != before;
         }
-        let target = self.pin_end();
+        let group = self.folder(id);
+        if group != 0 {
+            let ignore = self.ignore_pins;
+            let (moving, rest): (Vec<_>, Vec<_>) = self.slots.drain(..).partition(|s| {
+                s.id == id || (s.folder == group && (ignore || s.pin == pinned))
+            });
+            self.slots = rest;
+            let at = if pinned { 0 } else { self.pin_end() };
+            self.slots.splice(at..at, moving);
+            return self.active() != before;
+        }
+        let target = if pinned { 0 } else { self.pin_end() };
         if idx == target {
             return self.active() != before;
         }
         let slot = self.slots.remove(idx);
         self.slots.insert(target, slot);
-        true
+        self.active() != before
     }
     pub fn remove_live(&mut self, id: usize) -> bool {
         let Some(idx) = self.slots.iter().position(|s| s.id == id) else {
@@ -446,9 +459,39 @@ mod tests {
         assert_eq!(o.active(), [2, 4, 5, 1, 3]);
         // Already at front of unpinned -> no change.
         assert!(!o.promote_unpinned(5));
-        // Switching to pinned 4 does not change order.
+        // Switching to pinned 4 does not change order by default.
         assert!(!o.promote_unpinned(4));
         assert_eq!(o.active(), [2, 4, 5, 1, 3]);
+    }
+    #[test]
+    fn promote_pinned_reorders_pinned_zone_only_when_enabled() {
+        let mut o = Order::default();
+        o.sync(&live(&[1, 2, 3, 4, 5]));
+        o.toggle(2);
+        o.toggle(4);
+        assert_eq!(o.active(), [2, 4, 1, 3, 5]);
+        // Disabled by default: pinned windows stay fixed.
+        assert!(!o.promote_unpinned(4));
+        assert_eq!(o.active(), [2, 4, 1, 3, 5]);
+        // Enabled: pinned windows reorder among themselves by recency.
+        o.promote_pinned = true;
+        assert!(o.promote_unpinned(4));
+        assert_eq!(o.active(), [4, 2, 1, 3, 5]);
+        assert!(!o.promote_unpinned(4));
+        // Unpinned windows remain strictly behind the pinned zone.
+        assert!(o.promote_unpinned(5));
+        assert_eq!(o.active(), [4, 2, 5, 1, 3]);
+        // Pinned folder moves together to the front of the pinned zone.
+        assert!(o.merge(1, 3));
+        assert!(o.toggle(3));
+        assert_eq!(o.active(), [4, 2, 3, 5]);
+        assert!(o.promote_unpinned(1));
+        assert_eq!(o.active(), [3, 4, 2, 5]);
+        assert_eq!(o.members(3), [3, 1]);
+        // Disabling again locks pinned order immediately.
+        o.promote_pinned = false;
+        assert!(!o.promote_unpinned(2));
+        assert_eq!(o.active(), [3, 4, 2, 5]);
     }
     #[test]
     fn remove_live_closes_window_and_preserves_pinned_slot() {

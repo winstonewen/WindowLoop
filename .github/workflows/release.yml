@@ -33,7 +33,7 @@ jobs:
       - name: Package portable release
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v0.2.0" }
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v0.2.1" }
           $stage = Join-Path $PWD "dist\WindowLoop-$tag-x86_64-windows-portable"
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           Copy-Item "target\release\WindowLoop.exe" (Join-Path $stage "WindowLoop.exe") -Force

@@ -46,11 +46,11 @@ Windows' built-in `Alt+Tab` constantly shuffles your windows based on recency. E
 - **Liquid Glass UI & DWM Live Thumbnails**: Translucent frosted backdrop with specular highlights, smooth shadows, and real-time DWM window previews—plus a toggle in the tray to switch off blur whenever you prefer.
 - **Instant Performance**: Optimized render cache and native Win32 pipeline (`<70 ms` popup latency, `~6 ms` warm redraws, zero Electron/WebView overhead).
 - **Pinning & Predictable Ordering**:
-  - Right-click any card to **Pin here** or **Unpin**. Pinned items stay locked in fixed front slots.
+  - Right-click any card to **Pin here** or **Unpin**. By default pinned items stay locked in fixed front slots; you can also enable **Auto-Sort Pinned by Recent** in tray **Features** so pinned windows automatically sort among themselves by recency while still staying ahead of unpinned windows.
   - Unpinned windows automatically move to the front of the unpinned section when used, keeping recent work effortless to reach.
   - Drag cards to the **edge** of another card to reorder within the same pin group.
 - **Windows 11 Adaptive Grid**: Automatically adjusts card scale and grid dimensions to your system DPI, monitor work area, and window count—larger, crisper cards when fewer windows are open, smoothly compacting as you open more (up to 7 columns per row with `Page Up` / `Page Down` and mouse-wheel paging).
-- **Minimal Tray Footprint**: Only 3 right-click items—**Features** (`Window Folders`, `Liquid Glass`), **Launch at Startup**, and **Quit WindowLoop**. Exits cleanly and immediately restores Windows' default `Alt+Tab`.
+- **Minimal Tray Footprint**: Only 3 right-click items—**Features** (`Window Folders`, `Liquid Glass`, `Auto-Sort Pinned by Recent`), **Launch at Startup**, and **Quit WindowLoop**. Exits cleanly and immediately restores Windows' default `Alt+Tab`.
 
 ---
 
@@ -65,7 +65,7 @@ Group related windows (for example, your **IDE + Chat** or **Browser + Notes**) 
 - **Drag to Center to Merge**: While holding `Alt`, drag one window card onto the **center** of another card until you see **New Folder**, then release.
 - **Drag to Join**: Drag another window onto the center of an existing folder to add it.
 - **One-Step Group Summon**: Select the folder and release `Alt` (or click it) to restore and raise all open windows in that folder together.
-- **Smart Z-Order Stacking**: Inside a folder, **normal windows** are automatically placed in front of **maximized or fullscreen windows**, and group members are linked back-to-back so unrelated background apps never slip in between.
+- **Smart Z-Order Stacking**: Inside a folder, **smaller windows** are automatically placed in front of **larger, maximized, or fullscreen windows**, and group members are linked back-to-back so unrelated background apps never slip in between.
 - **Non-Destructive Management**: Right-click a folder card to **Remove** individual members or **Ungroup Folder** without closing any window.
 
 ---
@@ -101,7 +101,7 @@ Group related windows (for example, your **IDE + Chat** or **Browser + Notes**) 
 
 WindowLoop stores all state right next to `WindowLoop.exe` so your setup moves with the folder:
 
-- **`WindowLoop.ini`**: Stores feature toggles (`folders`, `glass`) and optional language override.
+- **`WindowLoop.ini`**: Stores feature toggles (`folders`, `glass`, `pin_mru`) and optional language override.
   - By default, WindowLoop automatically follows your Windows display language (Chinese UI on Chinese Windows, English UI everywhere else).
   - To force a specific language, add `lang=en` or `lang=zh` to `WindowLoop.ini`:
     ```ini
