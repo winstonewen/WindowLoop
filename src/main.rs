@@ -21,6 +21,7 @@ mod order;
 mod paint;
 mod panel;
 mod settings;
+mod updater;
 use folders::Action;
 use order::*;
 use settings::{Feature::*, Features};
@@ -35,6 +36,8 @@ static UI: AtomicUsize = AtomicUsize::new(0);
 static TASKBAR: AtomicUsize = AtomicUsize::new(0);
 static HELD: AtomicBool = AtomicBool::new(false);
 static ALT_ASYNC_OK: AtomicBool = AtomicBool::new(true);
+static LALT_DOWN: AtomicBool = AtomicBool::new(false);
+static RALT_DOWN: AtomicBool = AtomicBool::new(false);
 static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
 static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
@@ -50,6 +53,7 @@ const READY: u32 = WM_APP + 6;
 const FOREGROUND: u32 = WM_APP + 7;
 const TASKBAR_RECREATED: u32 = WM_APP + 8;
 const TRAY_CLICK: u32 = WM_APP + 9;
+const UPDATE_EVENT: u32 = WM_APP + 10;
 unsafe fn down(v: u16) -> bool {
     GetAsyncKeyState(v as i32) < 0
 }
@@ -61,45 +65,63 @@ unsafe extern "system" fn keys(code: i32, wp: usize, lp: isize) -> isize {
         let k = &*(lp as *const KBDLLHOOKSTRUCT);
         let key = k.vkCode as u16;
         let up = k.flags & LLKHF_UP != 0;
+        let is_alt = matches!(key, VK_MENU | VK_LMENU | VK_RMENU);
+        let alt_flag = k.flags & LLKHF_ALTDOWN != 0;
         match key {
             VK_CONTROL | VK_LCONTROL | VK_RCONTROL => CTRL_DOWN.store(!up, SeqCst),
             VK_SHIFT | VK_LSHIFT | VK_RSHIFT => SHIFT_DOWN.store(!up, SeqCst),
             VK_LWIN | VK_RWIN => WIN_DOWN.store(!up, SeqCst),
+            VK_LMENU => LALT_DOWN.store(!up, SeqCst),
+            VK_RMENU => RALT_DOWN.store(!up, SeqCst),
+            VK_MENU => {
+                LALT_DOWN.store(!up, SeqCst);
+                if up {
+                    RALT_DOWN.store(false, SeqCst);
+                }
+            }
             _ => {}
+        }
+        // Self-heal stale Alt state if an elevated hook or UAC desktop swallowed Alt key-up.
+        if !up && !is_alt && !alt_flag {
+            LALT_DOWN.store(false, SeqCst);
+            RALT_DOWN.store(false, SeqCst);
         }
         if !IN_MODAL.load(SeqCst) {
             if key == VK_TAB && up && EAT_TAB.swap(false, SeqCst) {
                 return 1;
             }
-            if !up && key == VK_TAB && k.flags & LLKHF_ALTDOWN != 0 {
+            if !up && key == VK_TAB && wp == WM_SYSKEYDOWN as usize && alt_flag {
                 // Security/anti-keylogger drivers can zero out GetAsyncKeyState for unsigned
-                // binaries while LLKHF_ALTDOWN still reports Alt accurately.
-                let async_ok = down(VK_MENU);
-                let ctrl = if async_ok {
-                    down(VK_CONTROL)
-                } else {
-                    CTRL_DOWN.load(SeqCst)
-                };
-                let win = if async_ok {
-                    down(VK_LWIN) || down(VK_RWIN)
-                } else {
-                    WIN_DOWN.load(SeqCst)
-                };
-                if !ctrl && !win {
-                    let shift = if async_ok {
-                        down(VK_SHIFT)
+                // binaries while LLKHF_ALTDOWN + hook Alt tracking still report Alt accurately.
+                let async_ok = down(VK_MENU) || down(VK_LMENU) || down(VK_RMENU);
+                let hook_alt = LALT_DOWN.load(SeqCst) || RALT_DOWN.load(SeqCst);
+                if hook_alt || async_ok {
+                    let ctrl = if async_ok {
+                        down(VK_CONTROL)
                     } else {
-                        SHIFT_DOWN.load(SeqCst)
+                        CTRL_DOWN.load(SeqCst)
                     };
-                    ALT_ASYNC_OK.store(async_ok, SeqCst);
-                    HELD.store(true, SeqCst);
-                    EAT_TAB.store(true, SeqCst);
-                    send(STEP, 0, if shift { -1 } else { 1 });
-                    return 1;
+                    let win = if async_ok {
+                        down(VK_LWIN) || down(VK_RWIN)
+                    } else {
+                        WIN_DOWN.load(SeqCst)
+                    };
+                    if !ctrl && !win {
+                        let shift = if async_ok {
+                            down(VK_SHIFT)
+                        } else {
+                            SHIFT_DOWN.load(SeqCst)
+                        };
+                        ALT_ASYNC_OK.store(async_ok, SeqCst);
+                        HELD.store(true, SeqCst);
+                        EAT_TAB.store(true, SeqCst);
+                        send(STEP, 0, if shift { -1 } else { 1 });
+                        return 1;
+                    }
                 }
             }
             if HELD.load(SeqCst) {
-                if up && matches!(key, VK_MENU | VK_LMENU | VK_RMENU) {
+                if up && is_alt {
                     HELD.store(false, SeqCst);
                     send(FINISH, 1, 0);
                 } else if !up {
@@ -110,7 +132,7 @@ unsafe extern "system" fn keys(code: i32, wp: usize, lp: isize) -> isize {
                             return 1;
                         }
                         VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT
-                            if k.flags & LLKHF_ALTDOWN != 0 =>
+                            if alt_flag =>
                         {
                             send(
                                 STEP,
@@ -126,9 +148,7 @@ unsafe extern "system" fn keys(code: i32, wp: usize, lp: isize) -> isize {
                             );
                             return 1;
                         }
-                        _ if !matches!(key, VK_MENU | VK_LMENU | VK_RMENU)
-                            && (k.flags & LLKHF_ALTDOWN == 0) =>
-                        {
+                        _ if !is_alt && !alt_flag => {
                             HELD.store(false, SeqCst);
                             send(FINISH, 1, 0);
                         }
@@ -296,6 +316,7 @@ struct State {
     hover_close: Option<usize>,
     press_close: Option<usize>,
     last_foreground: usize,
+    recent: Vec<usize>,
     icon: usize,
     tray_ready: bool,
     bg_blur: Vec<u32>,
@@ -304,4 +325,5 @@ struct State {
     demo: bool,
     pending: Option<(usize, usize, u32, u8)>,
     restoring: Option<panel::FolderRestore>,
+    update_ready: Option<bool>,
 }

@@ -2,6 +2,26 @@
 
 All notable changes to **WindowLoop (定序)** are documented in this file.
 
+## [0.2.2] - 2027-01-01
+
+### Added
+- **Built-In Silent GitHub Auto-Updater (Zero External Dependencies)**:
+  - Uses native Windows **WinHTTP** (automatically inherits system proxy settings) to check `winstonewen/WindowLoop` GitHub Releases and compare semantic versions.
+  - Downloads `WindowLoop.exe` and `SHA256SUMS.txt` and verifies both the PE `MZ` header and exact **SHA-256** digest via Windows **BCrypt** before touching the local binary.
+  - Performs an atomic, console-free in-place swap (`WindowLoop.exe` → `.old`, staged `.new` → `WindowLoop.exe`) only when idle (never interrupts an active `Alt+Tab` switch or tray menu), releases the single-instance mutex cleanly, relaunches with `--wait-pid`, and cleans up `.old` on startup while preserving `WindowLoop.ini` and `WindowLoop.order`.
+  - Added **Auto-Update** (`自动检查更新`, `auto_update` in `WindowLoop.ini`, enabled by default: checks 15s after launch and every 6 hours) in tray **Features**, plus a manual **Check for Updates** (`检查更新`) item in the tray menu.
+
+### Changed & Improved
+- **Global MRU Ordering & Instant One-Tap Switching**:
+  - Upgraded the tray toggle to **Sort by Recently Used** (`按最近使用排序`, reusing `pin_mru` in `WindowLoop.ini`). When enabled, all windows and folders sort globally by recency—slot #1 is always your active window/folder, slot #2 is always your previous window/folder, and pressing `Alt+Tab` immediately highlights slot #2 so one tap toggles cleanly between your two most recent apps. Turning it off restores all previously pinned slots intact.
+  - Added a live recency history stack (`recent`, seeded from Windows Z-order on startup) and `first_mru()` initial selection so pressing `Alt+Tab` never pre-selects the currently running window when 2+ windows are open.
+  - Automatically hides the inactive **Pin here / Unpin** card context menu entry while global **Sort by Recently Used** mode is active.
+
+### Fixed
+- **Prevent Plain `Tab` False-Triggering**: Explicitly tracks left/right `Alt` key state (`LALT_DOWN` / `RALT_DOWN`) inside `WH_KEYBOARD_LL`, requires `WM_SYSKEYDOWN` + `LLKHF_ALTDOWN` + observed `Alt` down to open the switcher, and self-heals stale `Alt` state on any non-Alt key without `LLKHF_ALTDOWN`. Fixes plain `Tab` accidentally summoning WindowLoop under elevated hooks (such as PowerToys) or anti-keylogger drivers.
+- **Reliable Foreground Window Detection**: Expanded `resolve_current()` matching (`fg` → `GA_ROOTOWNER` → `GA_ROOT` → same-PID window match → visible non-minimized `last_foreground` fallback) so owned dialogs, UWP/child windows, floating popups, or taskbar/IME focus no longer cause `Alt+Tab` to pre-select the currently active app.
+- **Consistent Folder Pin State**: Unifies pin flags for members of the same folder on load and when joining a folder, preventing a single application from splitting across pinned and unpinned slots in `WindowLoop.order`.
+
 ## [0.2.1] - 2026-12-27
 
 ### Added

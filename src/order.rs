@@ -47,6 +47,17 @@ impl Order {
                 slot.id = 0;
             }
         }
+        let pinned_folders: std::collections::HashSet<u32> = order
+            .slots
+            .iter()
+            .filter(|s| s.folder != 0 && s.pin)
+            .map(|s| s.folder)
+            .collect();
+        for slot in &mut order.slots {
+            if pinned_folders.contains(&slot.folder) {
+                slot.pin = true;
+            }
+        }
         order.normalize();
         order
     }
@@ -181,6 +192,11 @@ impl Order {
         // Keep the destination in place, respecting the pinned/unpinned boundary.
         let mut slot = self.slots.remove(index);
         slot.folder = n;
+        if !self.ignore_pins {
+            if let Some(pinned) = self.slots.iter().find(|s| s.folder == n).map(|s| s.pin) {
+                slot.pin = pinned;
+            }
+        }
         let pos = self
             .slots
             .iter()
@@ -328,6 +344,37 @@ pub fn first(order: &Order, ids: &[usize], current: usize, direction: i32) -> Op
     }
     Some(pinned.next().unwrap_or((anchor + 1) % ids.len()))
 }
+pub fn first_mru(
+    order: &Order,
+    ids: &[usize],
+    current: usize,
+    recent: &[usize],
+    direction: i32,
+) -> Option<usize> {
+    if ids.is_empty() {
+        return None;
+    }
+    if ids.len() == 1 {
+        return Some(0);
+    }
+    if direction < 0 {
+        return step(ids, current, -1);
+    }
+    let cur = order.leader(current);
+    for &raw in recent {
+        let cand = order.leader(raw);
+        if cand != 0 && cand != cur {
+            if let Some(pos) = ids.iter().position(|&id| id == cand) {
+                return Some(pos);
+            }
+        }
+    }
+    let fallback = first(order, ids, cur, direction)?;
+    if cur != 0 && ids[fallback] == cur {
+        return Some((fallback + 1) % ids.len());
+    }
+    Some(fallback)
+}
 pub fn step(ids: &[usize], cur: usize, delta: i32) -> Option<usize> {
     if ids.is_empty() {
         return None;
@@ -370,6 +417,87 @@ mod tests {
         order.sync(&live(&[4]));
         assert_eq!(first(&order, &order.active(), 4, 1), Some(0));
     }
+    #[test]
+    fn first_mru_selects_previous_different_window_and_respects_folders() {
+        let mut o = Order::default();
+        o.sync(&live(&[1, 2, 3, 4]));
+        o.toggle(1);
+        o.toggle(2);
+        o.toggle(3);
+        let ids = o.active();
+        assert_eq!(ids, [1, 2, 3, 4]);
+
+        // Ping-pong between slot 0 (id=1) and slot 2 (id=3) without disturbing fixed order.
+        assert_eq!(first_mru(&o, &ids, 1, &[1, 3, 2], 1), Some(2));
+        assert_eq!(first_mru(&o, &ids, 3, &[3, 1, 2], 1), Some(0));
+
+        // Skips closed windows in MRU history and picks next live different window.
+        assert_eq!(first_mru(&o, &ids, 1, &[1, 99, 4, 2], 1), Some(3));
+
+        // Empty MRU falls back cleanly and never picks current when >= 2 windows exist.
+        assert_eq!(first_mru(&o, &ids, 1, &[], 1), Some(1));
+        assert_eq!(first_mru(&o, &ids, 3, &[], 1), Some(0));
+
+        // Folder members collapse to the same leader so Alt+Tab leaves the folder.
+        assert!(o.merge(2, 1));
+        let f_ids = o.active();
+        assert_eq!(f_ids, [1, 3, 4]);
+        assert_eq!(first_mru(&o, &f_ids, 2, &[2, 1, 4], 1), Some(2));
+        assert_eq!(first_mru(&o, &f_ids, 2, &[2, 1], 1), Some(1));
+
+        // Reverse direction steps backwards from current.
+        assert_eq!(first_mru(&o, &f_ids, 1, &[1, 4], -1), Some(2));
+    }
+
+    #[test]
+    fn global_mru_mode_browser_wechat_qq_cycle() {
+        let mut o = Order::default();
+        let (browser, wechat, qq) = (1, 2, 3);
+        o.sync(&live(&[browser, wechat, qq]));
+        // Browser is pinned while WeChat and QQ are unpinned.
+        o.toggle(browser);
+        assert_eq!(o.active(), [browser, wechat, qq]);
+
+        // Enable global MRU mode: every switch promotes to index 0 and Alt+Tab defaults to index 1.
+        o.ignore_pins = true;
+        o.promote_pinned = true;
+        let mut recent = vec![browser, wechat, qq];
+
+        // In Browser -> switch to WeChat.
+        assert!(o.promote_unpinned(wechat));
+        recent.retain(|&v| v != wechat);
+        recent.insert(0, wechat);
+        let ids = o.active();
+        assert_eq!(ids, [wechat, browser, qq]);
+        assert_eq!(first_mru(&o, &ids, wechat, &recent, 1), Some(1));
+        assert_eq!(ids[1], browser);
+
+        // Press Alt+Tab in WeChat -> switches back to Browser (index 1).
+        assert!(o.promote_unpinned(browser));
+        recent.retain(|&v| v != browser);
+        recent.insert(0, browser);
+        let ids = o.active();
+        assert_eq!(ids, [browser, wechat, qq]);
+        assert_eq!(first_mru(&o, &ids, browser, &recent, 1), Some(1));
+        assert_eq!(ids[1], wechat);
+
+        // Switch to QQ -> QQ becomes index 0, Browser index 1, default selects index 1 (Browser).
+        assert!(o.promote_unpinned(qq));
+        recent.retain(|&v| v != qq);
+        recent.insert(0, qq);
+        let ids = o.active();
+        assert_eq!(ids, [qq, browser, wechat]);
+        assert_eq!(first_mru(&o, &ids, qq, &recent, 1), Some(1));
+        assert_eq!(ids[1], browser);
+
+        // Disable global MRU mode -> Browser's pinned slot is preserved and returns to front.
+        o.ignore_pins = false;
+        o.promote_pinned = false;
+        o.normalize();
+        assert_eq!(o.active(), [browser, qq, wechat]);
+        assert!(o.pinned(browser));
+    }
+
     #[test]
     fn first_two_alternate() {
         let mut o = Order::default();

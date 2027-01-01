@@ -6,6 +6,7 @@ pub enum Feature {
     Folders,
     Glass,
     PinMru,
+    AutoUpdate,
 }
 const OPTIONS: &[(Feature, &str, &str, &str, bool)] = &[
     (Folders, "folders", "窗口文件夹", "Window Folders", true),
@@ -13,10 +14,11 @@ const OPTIONS: &[(Feature, &str, &str, &str, bool)] = &[
     (
         PinMru,
         "pin_mru",
-        "固定窗口按最近使用排序",
-        "Auto-Sort Pinned by Recent",
+        "按最近使用排序",
+        "Sort by Recently Used",
         false,
     ),
+    (AutoUpdate, "auto_update", "自动检查更新", "Auto-Update", true),
 ];
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Features(u32);
@@ -86,9 +88,14 @@ impl Features {
 }
 impl State {
     pub fn apply_features(&mut self) {
+        let recent_all = self.features.on(PinMru);
         self.order.expand = !self.features.on(Folders);
-        self.order.promote_pinned = self.features.on(PinMru);
+        self.order.ignore_pins = recent_all;
+        self.order.promote_pinned = recent_all;
         self.order.normalize();
+        if recent_all {
+            self.sync_order_to_recent();
+        }
         self.ids = self.order.active();
     }
     pub unsafe fn toggle_feature(&mut self, index: usize) {
@@ -106,6 +113,13 @@ impl State {
         }
         self.features = next;
         self.apply_features();
+        if f == AutoUpdate && self.h != 0 {
+            if self.features.on(AutoUpdate) {
+                SetTimer(hwnd(self.h), TIMER_UPDATE_CHECK, 5_000, None);
+            } else {
+                KillTimer(hwnd(self.h), TIMER_UPDATE_CHECK);
+            }
+        }
     }
 }
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -208,7 +222,6 @@ pub unsafe fn append(menu: HMENU, enabled: bool) {
         5,
         w(i18n::tr("开机自动启动", "Launch at Startup")).as_ptr(),
     );
-    AppendMenuW(menu, MF_SEPARATOR, 0, null());
 }
 pub unsafe fn add_menu(menu: HMENU) {
     append(menu, startup_enabled())
@@ -265,6 +278,7 @@ mod tests {
         assert!(legacy.on(Folders));
         assert!(!legacy.on(Glass));
         assert!(!legacy.on(PinMru));
+        assert!(legacy.on(AutoUpdate));
         std::fs::write(&path, "[panel]\r\nsize=150\r\nlayout=five\r\n").unwrap();
         let mut flags = Features::load(&path);
         for &(f, _, _, _, def) in OPTIONS {
@@ -285,11 +299,12 @@ mod tests {
             flags.set(Glass, false);
             flags.set(PinMru, true);
             flags.menu(m);
-            let features = GetSubMenu(m, 2);
-            assert_eq!(GetMenuItemCount(features), 3);
+            let features = GetSubMenu(m, 1);
+            assert_eq!(GetMenuItemCount(features), 4);
             assert_ne!(GetMenuState(features, 300, MF_BYCOMMAND) & MF_CHECKED, 0);
             assert_eq!(GetMenuState(features, 301, MF_BYCOMMAND) & MF_CHECKED, 0);
             assert_ne!(GetMenuState(features, 302, MF_BYCOMMAND) & MF_CHECKED, 0);
+            assert_ne!(GetMenuState(features, 303, MF_BYCOMMAND) & MF_CHECKED, 0);
             DestroyMenu(m);
         }
     }

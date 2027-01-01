@@ -33,15 +33,18 @@ impl State {
     }
     pub fn context_actions(&self, i: usize) -> Vec<(String, Action)> {
         let id = self.ids[i];
-        let mut list = vec![(
-            if self.order.pinned(id) {
-                i18n::tr("取消固定", "Unpin")
-            } else {
-                i18n::tr("固定此位置", "Pin here")
-            }
-            .to_owned(),
-            Pin(id),
-        )];
+        let mut list = Vec::new();
+        if !self.order.ignore_pins {
+            list.push((
+                if self.order.pinned(id) {
+                    i18n::tr("取消固定", "Unpin")
+                } else {
+                    i18n::tr("固定此位置", "Pin here")
+                }
+                .to_owned(),
+                Pin(id),
+            ));
+        }
         if self.features.on(Folders) {
             let n = self.order.folder(id);
             if n == 0 {

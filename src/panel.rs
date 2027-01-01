@@ -280,6 +280,83 @@ impl State {
             KillTimer(hwnd(self.h), 1);
         }
     }
+    pub fn record_recent(&mut self, id: usize) {
+        let id = self.order.leader(id);
+        if id == 0 {
+            return;
+        }
+        self.recent.retain(|&v| v != id);
+        self.recent.insert(0, id);
+        if self.recent.len() > 64 {
+            self.recent.truncate(64);
+        }
+    }
+    pub fn sync_order_to_recent(&mut self) {
+        for &id in self.recent.iter().rev() {
+            self.order.promote_unpinned(id);
+        }
+    }
+    pub fn seed_recent_from_items(&mut self) {
+        self.recent.clear();
+        for item in &self.items {
+            let leader = self.order.leader(item.id);
+            if leader != 0 && !self.recent.contains(&leader) {
+                self.recent.push(leader);
+                if self.recent.len() >= 64 {
+                    break;
+                }
+            }
+        }
+    }
+    pub unsafe fn resolve_current(&self, fg: HWND) -> usize {
+        if !fg.is_null() && IsWindow(fg) != 0 {
+            if self.items.iter().any(|w| w.id == fg as usize) {
+                return self.order.leader(fg as usize);
+            }
+            let ro = GetAncestor(fg, GA_ROOTOWNER) as usize;
+            if ro != 0 && self.items.iter().any(|w| w.id == ro) {
+                return self.order.leader(ro);
+            }
+            let rt = GetAncestor(fg, GA_ROOT) as usize;
+            if rt != 0 && self.items.iter().any(|w| w.id == rt) {
+                return self.order.leader(rt);
+            }
+            let mut fg_pid = 0;
+            GetWindowThreadProcessId(fg, &mut fg_pid);
+            if fg_pid != 0 && fg_pid != GetCurrentProcessId() {
+                let mut first_same_pid = 0;
+                for item in &self.items {
+                    let mut p = 0;
+                    GetWindowThreadProcessId(hwnd(item.id), &mut p);
+                    if p == fg_pid {
+                        let leader = self.order.leader(item.id);
+                        if leader != 0 && leader == self.last_foreground {
+                            return leader;
+                        }
+                        if first_same_pid == 0 {
+                            first_same_pid = leader;
+                        }
+                    }
+                }
+                if first_same_pid != 0 {
+                    return first_same_pid;
+                }
+            }
+        }
+        // Fallback when focus is on an overlay/IME/taskbar while the last active app is still open.
+        let last = self.order.leader(self.last_foreground);
+        if last != 0 && self.ids.contains(&last) {
+            let open = self
+                .order
+                .members(last)
+                .into_iter()
+                .any(|m| IsWindowVisible(hwnd(m)) != 0 && IsIconic(hwnd(m)) == 0);
+            if open {
+                return last;
+            }
+        }
+        0
+    }
     pub unsafe fn next(&mut self, delta: i32) {
         if !self.shown {
             FOCUS_EPOCH.fetch_add(1, SeqCst);
@@ -292,24 +369,16 @@ impl State {
             if self.ids.is_empty() {
                 return;
             }
-            let root = GetAncestor(fg, GA_ROOTOWNER) as usize;
-            let current = self
-                .order
-                .leader(if self.items.iter().any(|w| w.id == fg as usize) {
-                    fg as usize
-                } else if self.items.iter().any(|w| w.id == root) {
-                    root
-                } else {
-                    0
-                });
-            if current != 0 && current != self.last_foreground {
+            let current = self.resolve_current(fg);
+            if current != 0 {
+                self.record_recent(current);
                 self.last_foreground = current;
                 if self.order.promote_unpinned(current) {
                     self.ids = self.order.active();
                     self.changed = true;
                 }
             }
-            self.sel = first(&self.order, &self.ids, current, delta).unwrap();
+            self.sel = first_mru(&self.order, &self.ids, current, &self.recent, delta).unwrap();
             self.layout();
             self.shown = true;
             self.hover = None;
@@ -579,6 +648,7 @@ impl State {
             }
         };
         let target_id = self.order.leader(target_id);
+        self.record_recent(target_id);
         if target_id == self.last_foreground {
             return;
         }
@@ -610,6 +680,7 @@ impl State {
         if self.last_foreground == target_id {
             self.last_foreground = 0;
         }
+        self.recent.retain(|&v| v != target_id);
         self.changed = true;
         self.persist();
         if self.ids.is_empty() {
@@ -658,6 +729,7 @@ impl State {
                 self.changed = true;
             }
             self.last_foreground = target_id;
+            self.record_recent(target_id);
             if !self.demo {
                 self.activate_card(target_id);
             }
