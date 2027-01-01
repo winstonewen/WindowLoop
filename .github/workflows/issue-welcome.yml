@@ -1,0 +1,40 @@
+name: Issue Welcome
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  welcome:
+    if: >-
+      github.event.issue.user.type != 'Bot' &&
+      github.event.issue.user.login != github.repository_owner
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post bilingual acknowledgment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const text = `${issue.title || ''}\n${issue.body || ''}`;
+            const isZh = /[\u4e00-\u9fff]/.test(text);
+            const body = isZh
+              ? [
+                  `感谢反馈 @${issue.user.login}！我们已经收到这个 Issue，会尽快结合源码排查并跟进。`,
+                  '',
+                  '如果方便的话，也可以补充你的 **Windows 版本**、**定序（WindowLoop）版本号** 以及复现步骤，方便我们更快定位和修复。',
+                ].join('\n')
+              : [
+                  `Thanks for reporting this, @${issue.user.login}! We have received your issue and will investigate shortly.`,
+                  '',
+                  'If not already included, sharing your **Windows version**, **WindowLoop version**, and reproduction steps will help us diagnose and fix it even faster.',
+                ].join('\n');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              body,
+            });
