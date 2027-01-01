@@ -2,6 +2,27 @@
 
 All notable changes to **WindowLoop (定序)** are documented in this file.
 
+## [0.2.4] - 2027-01-01
+
+### Added & Improved
+- **Instant Right-Click & Liquid Glass UI Overhaul**:
+  - Added persistent thread-local GDI `Surface` pools (panel, menu, text), `HFONT` cache, and downsampled menu backdrop cache—eliminating per-frame and per-string GDI allocations and synchronous `GdiFlush()` overhead.
+  - Eliminated redundant full-panel redraws when opening card context menus, added `WM_MOUSELEAVE` hover cleanup, and deferred disk persistence until panel dismissal so clicking menu actions responds instantaneously.
+  - Refined Liquid Glass styling across the context menu (translucent frosted surface, sky-blue / rose hover pills, frosted dividers, crisp vector icons), card hover/selection highlights, folder pin capsules and 2×2 mini-tiles, plus a header mode badge (`固定次序` / `最近使用`).
+- **Pinned Anchor Priority & Always-Visible Pin Action**:
+  - In fixed-order mode, pressing `Alt+Tab` now prioritizes pinned anchor slots when present (1st pinned → 2nd pinned, falling back to your previously used app when no other pinned anchor applies).
+  - Card right-click menus now always show **Pin here / Unpin**; clicking **Pin here** while in **Sort by Recently Used** mode automatically exits recent-sorting mode and pins the target card (or entire folder).
+
+### Fixed (Red-Team Security & Reliability Audit)
+- **Mixed-Pin Folder Semantics**: Upgraded `Action::Pin(usize, bool)` with explicit target pin state and `Order::set_pin()`, preventing mixed-state folders from accidentally unpinning when clicking **Pin here**.
+- **Independent Deferred Persistence Tracking**: Separately tracks `order` and `ini` dirty/failure states so a successful order write never masks an `ini` write failure; notifies once on panel dismissal and retries persistence on exit.
+- **Zero-Leak GDI Failure Handling**: Validates every GDI creation step with full rollback, never caches null `HFONT` handles, checks `UpdateLayeredWindow` return status, and rolls back context-menu state if menu rendering fails.
+- **Non-Destructive Recent-Order View**: **Sort by Recently Used** mode now uses an in-memory transient `recent_order` view without mutating saved fixed `slots` or writing to disk on focus changes, preserving exact pinned slot order when toggled off.
+- **Atomic Watchdog & Hook Recovery**: Uses atomic `HELD.compare_exchange` to prevent `Esc` + rapid `Alt`-release race commits, and retains an 80ms recovery watchdog when `GetAsyncKeyState` is blocked.
+- **Safe Single-Instance Update Handover**: Only the primary mutex-holding instance cleans staged `.new`/`.old` files; validates staged binaries before swap and keeps the running instance alive if applying an update fails.
+- **Layered Folder Z-Order & Modal Dialog Mapping**: Chains topmost and non-topmost folder members within separate z-bands and maps foreground modal dialogs back to their owning folder member.
+- **Strict Cleanliness**: Zero warnings under `RUSTFLAGS="-D warnings"` and `clippy::all`, full `rustfmt` compliance, and 49 passing unit tests.
+
 ## [0.2.3] - 2027-01-01
 
 ### Fixed & Changed

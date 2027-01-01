@@ -228,9 +228,9 @@ pub unsafe fn capture_blurred_backdrop(x: i32, y: i32, w: i32, h: i32, scale: f3
     let step = sample_step(scale);
     let sw = (w + step - 1) / step;
     let sh = (h + step - 1) / step;
-    let (c, bmp, old) = canvas(screen, sw, sh, scale / step as f32);
     let mut out = Vec::new();
-    if !c.ptr.is_null() {
+    if let Some(mut surf) = try_create_surface(screen, sw, sh) {
+        let mut c = surf.as_canvas(scale / step as f32);
         SetStretchBltMode(c.dc, HALFTONE);
         SetBrushOrgEx(c.dc, 0, 0, null_mut());
         let ok = StretchBlt(c.dc, 0, 0, sw, sh, screen, x, y, w, h, SRCCOPY) != 0;
@@ -241,9 +241,6 @@ pub unsafe fn capture_blurred_backdrop(x: i32, y: i32, w: i32, h: i32, scale: f3
             box_blur_3pass(&mut out, sw as usize, sh as usize, radius.round() as usize);
         }
     }
-    SelectObject(c.dc, old);
-    DeleteObject(bmp);
-    DeleteDC(c.dc);
     ReleaseDC(null_mut(), screen);
     out
 }
@@ -255,10 +252,20 @@ impl Canvas {
     fn pf(&self, x: f32) -> f32 {
         x * self.scale
     }
-    unsafe fn buf_mut(&self) -> &mut [u32] {
+    unsafe fn buf_mut(&mut self) -> &mut [u32] {
         std::slice::from_raw_parts_mut(self.ptr, (self.width * self.height) as usize)
     }
-    unsafe fn fill_round_grad(&self, x: f32, y: f32, w: f32, h: f32, r: f32, top: Rgba, bot: Rgba) {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fill_round_grad(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        top: Rgba,
+        bot: Rgba,
+    ) {
         let (lx, ly, lw, lh) = (self.pf(x), self.pf(y), self.pf(w), self.pf(h));
         let rr = self.pf(r).min(lw * 0.5).min(lh * 0.5).max(0.0);
         let cx = lx + lw * 0.5;
@@ -332,8 +339,9 @@ impl Canvas {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     unsafe fn stroke_round_grad(
-        &self,
+        &mut self,
         x: f32,
         y: f32,
         w: f32,
@@ -415,7 +423,7 @@ impl Canvas {
             }
         }
     }
-    unsafe fn line_aa(&self, ax: f32, ay: f32, bx: f32, by: f32, thickness: f32, col: Rgba) {
+    unsafe fn line_aa(&mut self, ax: f32, ay: f32, bx: f32, by: f32, thickness: f32, col: Rgba) {
         let (ax, ay, bx, by) = (self.pf(ax), self.pf(ay), self.pf(bx), self.pf(by));
         let half_th = (thickness * self.scale).max(1.0) * 0.5;
         let pad = half_th + 1.5;
@@ -442,8 +450,9 @@ impl Canvas {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     unsafe fn text(
-        &self,
+        &mut self,
         x: i32,
         y: i32,
         width: i32,
@@ -455,89 +464,81 @@ impl Canvas {
         align: u32,
     ) {
         let (px, py, pw, ph) = (self.p(x), self.p(y), self.p(width), self.p(height));
-        if pw <= 0 || ph <= 0 {
+        if pw <= 0 || ph <= 0 || self.dc.is_null() {
             return;
         }
-        let (sc, bmp, old) = canvas(self.dc, pw, ph, self.scale);
-        if sc.ptr.is_null() {
-            SelectObject(sc.dc, old);
-            DeleteObject(bmp);
-            DeleteDC(sc.dc);
+        let font_px = self.p(size).max(1);
+        let ascii = txt.is_ascii();
+        let font = cached_font(font_px, bold, ascii);
+        if font.is_null() {
             return;
         }
-        let sbuf = std::slice::from_raw_parts_mut(sc.ptr, (pw * ph) as usize);
-        sbuf.fill(0);
-
-        let family = if txt.is_ascii() {
-            "Segoe UI"
-        } else {
-            "Microsoft YaHei UI"
-        };
-        let f = CreateFontW(
-            -self.p(size),
-            0,
-            0,
-            0,
-            if bold { 600 } else { 400 },
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            4, // ANTIALIASED_QUALITY (grayscale AA for clean alpha extraction)
-            0,
-            w(family).as_ptr(),
-        );
-        let old_f = SelectObject(sc.dc, f);
-        SetTextColor(sc.dc, 0x00ffffff);
-        SetBkMode(sc.dc, TRANSPARENT as i32);
-        let mut bounds = RECT {
-            left: 0,
-            top: 0,
-            right: pw,
-            bottom: ph,
-        };
-        DrawTextW(
-            sc.dc,
-            w(txt).as_ptr(),
-            -1,
-            &mut bounds,
-            DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_VCENTER | align,
-        );
-        GdiFlush();
-        SelectObject(sc.dc, old_f);
-        DeleteObject(f);
-
+        let wide = w(txt);
+        let dc = self.dc;
+        let width_px = self.width;
+        let height_px = self.height;
+        let dst = self.buf_mut();
+        let stride = width_px as usize;
         let tr = ((rgb >> 16) & 255) as u8;
         let tg = ((rgb >> 8) & 255) as u8;
         let tb = (rgb & 255) as u8;
-        let dst = self.buf_mut();
-        let stride = self.width as usize;
-        for sy in 0..ph {
-            let dy = py + sy;
-            if dy < 0 || dy >= self.height {
-                continue;
+
+        TEXT_SURFACE.with(|cell| {
+            let mut surf = cell.borrow_mut();
+            if !surf.ensure_at_least(dc, pw, ph) {
+                return;
             }
-            let drow = dy as usize * stride;
-            let srow = sy as usize * pw as usize;
-            for sx in 0..pw {
-                let dx = px + sx;
-                if dx < 0 || dx >= self.width {
+            let sstride = surf.width as usize;
+            let sbuf = std::slice::from_raw_parts_mut(surf.ptr, sstride * surf.height as usize);
+            for sy in 0..ph as usize {
+                let row = sy * sstride;
+                sbuf[row..row + pw as usize].fill(0);
+            }
+            let old_f = SelectObject(surf.dc, font as HGDIOBJ);
+            if old_f.is_null() || old_f == GDI_ERR {
+                return;
+            }
+            SetTextColor(surf.dc, 0x00ffffff);
+            SetBkMode(surf.dc, TRANSPARENT as i32);
+            let mut bounds = RECT {
+                left: 0,
+                top: 0,
+                right: pw,
+                bottom: ph,
+            };
+            DrawTextW(
+                surf.dc,
+                wide.as_ptr(),
+                -1,
+                &mut bounds,
+                DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_VCENTER | align,
+            );
+            GdiFlush();
+            SelectObject(surf.dc, old_f);
+
+            for sy in 0..ph {
+                let dy = py + sy;
+                if dy < 0 || dy >= height_px {
                     continue;
                 }
-                let sp = sbuf[srow + sx as usize];
-                let cov = (((sp >> 16) & 255).max((sp >> 8) & 255).max(sp & 255)) as u8;
-                if cov > 0 {
-                    dst[drow + dx as usize] = blend_over(dst[drow + dx as usize], tr, tg, tb, cov);
+                let drow = dy as usize * stride;
+                let srow = sy as usize * sstride;
+                for sx in 0..pw {
+                    let dx = px + sx;
+                    if dx < 0 || dx >= width_px {
+                        continue;
+                    }
+                    let sp = sbuf[srow + sx as usize];
+                    let cov = (((sp >> 16) & 255).max((sp >> 8) & 255).max(sp & 255)) as u8;
+                    if cov > 0 {
+                        dst[drow + dx as usize] =
+                            blend_over(dst[drow + dx as usize], tr, tg, tb, cov);
+                    }
                 }
             }
-        }
-        SelectObject(sc.dc, old);
-        DeleteObject(bmp);
-        DeleteDC(sc.dc);
+        });
     }
-    unsafe fn draw_icon(&self, x: i32, y: i32, size: i32, icon: usize) -> bool {
+    unsafe fn draw_icon(&mut self, x: i32, y: i32, size: i32, icon: usize) -> bool {
         if icon == 0 {
             return false;
         }
@@ -598,7 +599,7 @@ impl Canvas {
         }
         ok
     }
-    unsafe fn logo(&self, x: i32, y: i32) {
+    unsafe fn logo(&mut self, x: i32, y: i32) {
         let (xf, yf) = (x as f32, y as f32);
         self.fill_round_grad(
             xf,
@@ -637,7 +638,7 @@ impl Canvas {
             Rgba(20, 120, 245, 255),
         );
     }
-    unsafe fn pin(&self, x: i32, y: i32, blue: bool) {
+    unsafe fn pin(&mut self, x: i32, y: i32, blue: bool) {
         let col = if blue {
             Rgba(14, 118, 245, 245)
         } else {
@@ -649,8 +650,9 @@ impl Canvas {
         self.fill_round_grad(xf + 2.0, yf + 8.0, 12.0, 2.8, 1.4, col, col);
         self.fill_round_grad(xf + 7.0, yf + 10.0, 2.0, 5.5, 1.0, col, col);
     }
+    #[allow(clippy::too_many_arguments)]
     unsafe fn close_button(
-        &self,
+        &mut self,
         x: i32,
         y: i32,
         w: i32,
@@ -707,19 +709,21 @@ impl Canvas {
         self.line_aa(cx - d, cy - d, cx + d, cy + d, 1.7, fg);
         self.line_aa(cx + d, cy - d, cx - d, cy + d, 1.7, fg);
     }
-    unsafe fn tint(&self, bg_blur: &[u32], menu: bool) {
-        let stride = self.width as usize;
-        let h = self.height.max(1) as f32;
-        let w = self.width.max(1) as f32;
-        let has_bg = bg_blur.len() == (self.width * self.height) as usize;
+    unsafe fn tint(&mut self, bg_blur: &[u32], menu: bool) {
+        let width_px = self.width;
+        let height_px = self.height;
+        let stride = width_px as usize;
+        let h = height_px.max(1) as f32;
+        let w = width_px.max(1) as f32;
+        let has_bg = bg_blur.len() == (width_px * height_px) as usize;
         let buf = self.buf_mut();
-        for py in 0..self.height {
+        for py in 0..height_px {
             let ty = py as f32 / h;
             let row = py as usize * stride;
             let top_sheen = (1.0 - ty * 3.8).clamp(0.0, 1.0);
             let top_sheen2 = top_sheen * top_sheen;
             let bot_glow = ((ty - 0.72) / 0.28).clamp(0.0, 1.0);
-            for px in 0..self.width {
+            for px in 0..width_px {
                 let tx = px as f32 / w;
                 let hx_curve = 1.0 - ((tx - 0.5) * 2.0).powi(2) * 0.45;
                 let sheen = top_sheen2 * hx_curve;
@@ -732,8 +736,8 @@ impl Canvas {
                     .saturating_add((bot_glow * 7.0) as u8);
                 let tb = lerp_u8(255, 248, ty);
                 let tint_a = lerp_u8(
-                    if menu { 112 } else { 62 },
-                    if menu { 96 } else { 44 },
+                    if menu { 218 } else { 62 },
+                    if menu { 202 } else { 44 },
                     (ty * 1.15).min(1.0),
                 )
                 .saturating_add((sheen * 26.0) as u8)
@@ -756,9 +760,11 @@ impl Canvas {
             }
         }
     }
-    unsafe fn backdrop(&self, bg_blur: &[u32], menu: bool) {
-        let h = self.height.max(1) as f32;
-        let w = self.width.max(1) as f32;
+    unsafe fn backdrop(&mut self, bg_blur: &[u32], menu: bool) {
+        let width_px = self.width;
+        let height_px = self.height;
+        let h = height_px.max(1) as f32;
+        let w = width_px.max(1) as f32;
         let lw = w / self.scale;
         let lh = h / self.scale;
         let radius = self
@@ -769,14 +775,14 @@ impl Canvas {
         let cy = h * 0.5;
         let hx = w * 0.5;
         let hy = h * 0.5;
-        let step = if menu { 1 } else { sample_step(self.scale) };
-        let sw = (self.width + step - 1) / step;
-        let sh = (self.height + step - 1) / step;
+        let step = sample_step(self.scale);
+        let sw = (width_px + step - 1) / step;
+        let sh = (height_px + step - 1) / step;
         if step == 1 {
             self.tint(bg_blur, menu);
         } else {
             let mut pixels = vec![0; (sw * sh) as usize];
-            let small = Canvas {
+            let mut small = Canvas {
                 width: sw,
                 height: sh,
                 ptr: pixels.as_mut_ptr(),
@@ -784,7 +790,7 @@ impl Canvas {
                 dc: null_mut(),
             };
             small.tint(bg_blur, menu);
-            expand_glass(&pixels, self.buf_mut(), self.width as usize, step as usize);
+            expand_glass(&pixels, self.buf_mut(), width_px as usize, step as usize);
         }
         // Only the four corners need rounded-rectangle coverage.
         let buf = self.buf_mut();
@@ -794,9 +800,9 @@ impl Canvas {
                 let d = sdf_round_rect(x as f32 + 0.5, y as f32 + 0.5, cx, cy, hx, hy, radius);
                 if d > -0.5 {
                     let t = ((0.5 - d).max(0.0) * 256.0).round() as u32;
-                    for py in [y, self.height - 1 - y] {
-                        for px in [x, self.width - 1 - x] {
-                            let p = &mut buf[(py * self.width + px) as usize];
+                    for py in [y, height_px - 1 - y] {
+                        for px in [x, width_px - 1 - x] {
+                            let p = &mut buf[(py * width_px + px) as usize];
                             *p = mix_pixels(0, *p, t);
                         }
                     }
@@ -841,7 +847,7 @@ impl Canvas {
     }
     // Cache only the three static card styles. Window titles, icons and
     // controls remain live, and no desktop pixels are stored in these tiles.
-    unsafe fn card(&self, x: i32, y: i32, sel: bool, hot: bool) {
+    unsafe fn card(&mut self, x: i32, y: i32, sel: bool, hot: bool) {
         #[derive(Default)]
         struct Tiles {
             scale: f32,
@@ -857,28 +863,31 @@ impl Canvas {
             self.card_surface(x as f32, y as f32, sel, hot);
             return;
         }
+        let scale = self.scale;
+        let canvas_w = self.width;
+        let buf = self.buf_mut();
         CARDS.with(|cell| {
             let mut tiles = cell.borrow_mut();
-            if tiles.scale != self.scale {
+            if tiles.scale != scale {
                 *tiles = Tiles {
-                    scale: self.scale,
+                    scale,
                     ..Default::default()
                 };
             }
             let pixels = &mut tiles.styles[if sel { 2 } else { hot as usize }];
             if pixels.is_empty() {
                 pixels.resize((width * height) as usize, 0);
-                let tile = Canvas {
+                let mut tile = Canvas {
                     width,
                     height,
-                    scale: self.scale,
+                    scale,
                     ptr: pixels.as_mut_ptr(),
                     dc: null_mut(),
                 };
                 tile.card_surface(0.0, 0.0, sel, hot);
             }
-            let stride = self.width as usize;
-            let dst = &mut self.buf_mut()[(top * self.width + left) as usize..];
+            let stride = canvas_w as usize;
+            let dst = &mut buf[(top * canvas_w + left) as usize..];
             for (row, src) in dst
                 .chunks_mut(stride)
                 .zip(pixels.chunks_exact(width as usize))
@@ -890,7 +899,7 @@ impl Canvas {
         });
     }
 
-    unsafe fn card_surface(&self, xf: f32, yf: f32, sel: bool, hot: bool) {
+    unsafe fn card_surface(&mut self, xf: f32, yf: f32, sel: bool, hot: bool) {
         // Soft ambient glass shadow
         self.fill_round_grad(
             xf + 1.0,
@@ -898,32 +907,32 @@ impl Canvas {
             234.0,
             168.0,
             16.0,
-            Rgba(16, 30, 56, if sel { 34 } else { 22 }),
-            Rgba(16, 30, 56, if sel { 50 } else { 30 }),
+            Rgba(14, 28, 56, if sel { 38 } else { 20 }),
+            Rgba(14, 28, 56, if sel { 56 } else { 28 }),
         );
         // Frosted Liquid Glass card body (slightly more legible than the clear outer glass tray)
         let (card_top, card_bot, rim_top, rim_bot, rim_w) = if sel {
             (
-                Rgba(240, 248, 255, 198),
-                Rgba(212, 232, 255, 174),
-                Rgba(22, 128, 252, 242),
-                Rgba(68, 162, 255, 220),
-                2.2,
+                Rgba(242, 249, 255, 212),
+                Rgba(214, 234, 255, 188),
+                Rgba(18, 122, 252, 248),
+                Rgba(74, 166, 255, 228),
+                2.3,
             )
         } else if hot {
             (
-                Rgba(255, 255, 255, 172),
-                Rgba(236, 244, 255, 146),
-                Rgba(255, 255, 255, 238),
-                Rgba(136, 192, 255, 180),
-                1.5,
+                Rgba(255, 255, 255, 188),
+                Rgba(238, 246, 255, 162),
+                Rgba(255, 255, 255, 245),
+                Rgba(124, 186, 255, 195),
+                1.6,
             )
         } else {
             (
-                Rgba(255, 255, 255, 138),
-                Rgba(240, 246, 255, 112),
-                Rgba(255, 255, 255, 218),
-                Rgba(255, 255, 255, 108),
+                Rgba(255, 255, 255, 144),
+                Rgba(240, 246, 255, 118),
+                Rgba(255, 255, 255, 222),
+                Rgba(255, 255, 255, 114),
                 1.15,
             )
         };
@@ -970,7 +979,7 @@ impl Canvas {
         );
     }
 
-    unsafe fn folder_icon(&self, x: i32, y: i32) {
+    unsafe fn folder_icon(&mut self, x: i32, y: i32) {
         let (x, y) = (x as f32, y as f32);
         self.fill_round_grad(
             x,
@@ -1001,14 +1010,33 @@ impl Canvas {
             Rgba(211, 123, 17, 245),
         );
     }
-    unsafe fn folder_card(&self, s: &State, i: usize, n: u32, x: i32, y: i32) {
+    unsafe fn folder_card(&mut self, s: &State, i: usize, n: u32, x: i32, y: i32) {
         let id = s.ids[i];
         let members = s.order.members(id);
         self.folder_icon(x + 13, y + 11);
         let title = &s.order.names[&n];
         self.text(x + 41, y + 7, 132, 27, title, 13, true, 0x142238, 0);
         if s.order.pinned(id) {
-            self.pin(x + 176, y + 13, true);
+            self.fill_round_grad(
+                x as f32 + 170.0,
+                y as f32 + 9.0,
+                22.0,
+                22.0,
+                11.0,
+                Rgba(230, 243, 255, 210),
+                Rgba(206, 229, 255, 185),
+            );
+            self.stroke_round_grad(
+                x as f32 + 170.0,
+                y as f32 + 9.0,
+                22.0,
+                22.0,
+                11.0,
+                1.0,
+                Rgba(255, 255, 255, 225),
+                Rgba(120, 180, 255, 145),
+            );
+            self.pin(x + 173, y + 12, true);
         }
         self.fill_round_grad(
             x as f32 + 196.,
@@ -1016,8 +1044,18 @@ impl Canvas {
             27.,
             21.,
             10.,
-            Rgba(255, 255, 255, 200),
-            Rgba(222, 237, 254, 215),
+            Rgba(255, 255, 255, 212),
+            Rgba(222, 237, 254, 225),
+        );
+        self.stroke_round_grad(
+            x as f32 + 196.,
+            y as f32 + 10.,
+            27.,
+            21.,
+            10.,
+            1.0,
+            Rgba(255, 255, 255, 220),
+            Rgba(168, 206, 248, 130),
         );
         self.text(
             x + 193,
@@ -1042,8 +1080,18 @@ impl Canvas {
                 102.,
                 50.,
                 8.,
-                Rgba(255, 255, 255, 185),
-                Rgba(240, 247, 255, 160),
+                Rgba(255, 255, 255, 196),
+                Rgba(240, 247, 255, 172),
+            );
+            self.stroke_round_grad(
+                left as f32,
+                top as f32,
+                102.,
+                50.,
+                8.,
+                1.0,
+                Rgba(255, 255, 255, 215),
+                Rgba(195, 218, 246, 120),
             );
             if j == 3 && members.len() > 4 {
                 self.text(
@@ -1100,7 +1148,7 @@ impl Canvas {
             }
         }
     }
-    unsafe fn body(&self, s: &State) {
+    unsafe fn body(&mut self, s: &State) {
         let mut cache = s.backdrop.borrow_mut();
         if cache.len() != (self.width * self.height) as usize {
             if s.features.on(Glass) {
@@ -1117,7 +1165,7 @@ impl Canvas {
                     Rgba(224, 235, 249, 255),
                 );
             }
-            self.title(s.width);
+            self.title(s.width, s.order.sort_recent);
             cache.clear();
             cache.extend_from_slice(self.buf_mut());
         } else {
@@ -1323,7 +1371,7 @@ impl Canvas {
             }
         }
     }
-    unsafe fn title(&self, logical_w: i32) {
+    unsafe fn title(&mut self, logical_w: i32, sort_recent: bool) {
         let title_w = if i18n::is_zh() { 84.0 } else { 142.0 };
         let title_x = (logical_w as f32 - title_w) * 0.5;
         self.fill_round_grad(
@@ -1332,8 +1380,8 @@ impl Canvas {
             title_w,
             28.0,
             14.0,
-            Rgba(255, 255, 255, 108),
-            Rgba(242, 248, 255, 76),
+            Rgba(255, 255, 255, 128),
+            Rgba(242, 248, 255, 92),
         );
         self.stroke_round_grad(
             title_x,
@@ -1342,8 +1390,8 @@ impl Canvas {
             28.0,
             14.0,
             1.0,
-            Rgba(255, 255, 255, 168),
-            Rgba(255, 255, 255, 72),
+            Rgba(255, 255, 255, 192),
+            Rgba(255, 255, 255, 86),
         );
         self.text(
             0,
@@ -1356,43 +1404,373 @@ impl Canvas {
             0x0f1b2e,
             DT_CENTER,
         );
+        if logical_w >= 460 {
+            let (badge_txt, badge_w, top_c, bot_c, rim_c, txt_rgb) = if sort_recent {
+                (
+                    i18n::tr("最近使用", "Recent"),
+                    if i18n::is_zh() { 68.0 } else { 62.0 },
+                    Rgba(224, 240, 255, 160),
+                    Rgba(200, 226, 255, 130),
+                    Rgba(122, 182, 252, 155),
+                    0x14539a,
+                )
+            } else {
+                (
+                    i18n::tr("固定次序", "Fixed Order"),
+                    if i18n::is_zh() { 68.0 } else { 86.0 },
+                    Rgba(255, 255, 255, 138),
+                    Rgba(238, 245, 255, 108),
+                    Rgba(255, 255, 255, 185),
+                    0x2b4568,
+                )
+            };
+            let bx = logical_w as f32 - 20.0 - badge_w;
+            self.fill_round_grad(bx, 17.0, badge_w, 22.0, 11.0, top_c, bot_c);
+            self.stroke_round_grad(
+                bx,
+                17.0,
+                badge_w,
+                22.0,
+                11.0,
+                1.0,
+                Rgba(255, 255, 255, 200),
+                rim_c,
+            );
+            self.text(
+                bx as i32,
+                17,
+                badge_w as i32,
+                22,
+                badge_txt,
+                11,
+                true,
+                txt_rgb,
+                DT_CENTER,
+            );
+        }
     }
-    unsafe fn menu_body(&self, s: &State) {
-        self.backdrop(&[], true);
-        for (row, (title, action)) in s.menu_rows().iter().enumerate() {
+    unsafe fn menu_backdrop_cached(&mut self, glass: bool) {
+        #[derive(Default)]
+        struct MenuCache {
+            width: i32,
+            height: i32,
+            scale: f32,
+            glass: bool,
+            pixels: Vec<u32>,
+        }
+        thread_local! {
+            static MENU_BG: std::cell::RefCell<MenuCache> = Default::default();
+        }
+        MENU_BG.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let need = (self.width * self.height) as usize;
+            if cache.width != self.width
+                || cache.height != self.height
+                || cache.scale != self.scale
+                || cache.glass != glass
+                || cache.pixels.len() != need
+            {
+                if glass {
+                    self.backdrop(&[], true);
+                } else {
+                    self.buf_mut().fill(0);
+                    self.fill_round_grad(
+                        0.0,
+                        0.0,
+                        self.width as f32 / self.scale,
+                        self.height as f32 / self.scale,
+                        11.0,
+                        Rgba(250, 252, 255, 250),
+                        Rgba(236, 243, 252, 248),
+                    );
+                    self.stroke_round_grad(
+                        0.5,
+                        0.5,
+                        self.width as f32 / self.scale - 1.0,
+                        self.height as f32 / self.scale - 1.0,
+                        10.5,
+                        1.2,
+                        Rgba(255, 255, 255, 240),
+                        Rgba(175, 200, 232, 175),
+                    );
+                }
+                cache.width = self.width;
+                cache.height = self.height;
+                cache.scale = self.scale;
+                cache.glass = glass;
+                cache.pixels.clear();
+                cache.pixels.extend_from_slice(self.buf_mut());
+            } else {
+                self.buf_mut().copy_from_slice(&cache.pixels);
+            }
+        });
+    }
+    unsafe fn menu_body(&mut self, s: &State) {
+        self.menu_backdrop_cached(s.features.on(Glass));
+        let rows = s.menu_rows();
+        for (row, (title, action)) in rows.iter().enumerate() {
             let y = 5 + row as i32 * folders::ROW;
             let hot = s.menu_hover == Some(row);
-            let bg = if hot {
-                Rgba(202, 228, 255, 255)
+            let danger = matches!(action, Action::Dissolve(_));
+            // Subtle frosted divider between Pin and folder actions, or before Dissolve.
+            if row > 0
+                && (matches!(rows[row - 1].1, Action::Pin(_, _)) || danger)
+                && !hot
+                && s.menu_hover != Some(row - 1)
+            {
+                self.fill_round_grad(
+                    12.0,
+                    y as f32 - 0.5,
+                    (folders::MENU_W - 24) as f32,
+                    1.0,
+                    0.5,
+                    Rgba(148, 176, 212, 78),
+                    Rgba(148, 176, 212, 78),
+                );
+            }
+            if hot {
+                let (top, bot, rim) = if danger {
+                    (
+                        Rgba(255, 228, 230, 236),
+                        Rgba(252, 210, 214, 228),
+                        Rgba(236, 122, 128, 165),
+                    )
+                } else {
+                    (
+                        Rgba(214, 236, 255, 238),
+                        Rgba(188, 222, 255, 228),
+                        Rgba(72, 154, 252, 175),
+                    )
+                };
+                self.fill_round_grad(
+                    5.0,
+                    y as f32 + 1.0,
+                    (folders::MENU_W - 10) as f32,
+                    (folders::ROW - 3) as f32,
+                    8.0,
+                    top,
+                    bot,
+                );
+                self.stroke_round_grad(
+                    5.0,
+                    y as f32 + 1.0,
+                    (folders::MENU_W - 10) as f32,
+                    (folders::ROW - 3) as f32,
+                    8.0,
+                    1.0,
+                    Rgba(255, 255, 255, 220),
+                    rim,
+                );
+            }
+            let color = if danger {
+                if hot {
+                    0xa31c18
+                } else {
+                    0xb42d28
+                }
+            } else if hot {
+                0x093166
             } else {
-                Rgba(244, 249, 255, 248)
-            };
-            self.fill_round_grad(
-                4.,
-                y as f32,
-                (folders::MENU_W - 8) as f32,
-                (folders::ROW - 1) as f32,
-                7.,
-                bg,
-                bg,
-            );
-            let color = if matches!(action, Action::Dissolve(_)) {
-                0xab3734
-            } else {
-                0x133b68
+                0x162e4d
             };
             match action {
-                Action::Pin(_) => self.pin(13, y + 10, true),
-                Action::Create(_) | Action::Join(_, _) => self.folder_icon(11, y + 8),
-                _ => {}
+                Action::Pin(_, _) => self.pin(14, y + 10, true),
+                Action::Create(_) | Action::Join(_, _) => self.folder_icon(12, y + 9),
+                Action::Remove(_, _) => {
+                    let c = if hot {
+                        Rgba(22, 108, 218, 230)
+                    } else {
+                        Rgba(72, 102, 138, 200)
+                    };
+                    self.stroke_round_grad(15.0, y as f32 + 11.0, 14.0, 14.0, 7.0, 1.3, c, c);
+                    self.fill_round_grad(18.5, y as f32 + 17.2, 7.0, 1.6, 0.8, c, c);
+                }
+                Action::Dissolve(_) => {
+                    let c = Rgba(184, 52, 48, if hot { 245 } else { 215 });
+                    self.stroke_round_grad(14.0, y as f32 + 11.0, 8.0, 8.0, 2.0, 1.3, c, c);
+                    self.stroke_round_grad(20.0, y as f32 + 17.0, 8.0, 8.0, 2.0, 1.3, c, c);
+                }
+                Action::More => {
+                    let c = Rgba(46, 98, 168, 220);
+                    for d in 0..3 {
+                        self.fill_round_grad(
+                            15.0 + d as f32 * 5.0,
+                            y as f32 + 16.5,
+                            3.0,
+                            3.0,
+                            1.5,
+                            c,
+                            c,
+                        );
+                    }
+                }
+                Action::Merge(..) => {}
             }
-            self.text(38, y, 174, folders::ROW, title, 13, true, color, 0);
+            self.text(39, y, 173, folders::ROW, title, 13, true, color, 0);
         }
     }
 }
 
-unsafe fn canvas(h: HDC, width: i32, height: i32, scale: f32) -> (Canvas, HBITMAP, HGDIOBJ) {
-    let dc = CreateCompatibleDC(h);
+struct Surface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    ptr: *mut u32,
+    width: i32,
+    height: i32,
+}
+
+impl Default for Surface {
+    fn default() -> Self {
+        Self {
+            dc: null_mut(),
+            bmp: null_mut(),
+            old: null_mut(),
+            ptr: null_mut(),
+            width: 0,
+            height: 0,
+        }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe { self.release() };
+    }
+}
+
+const GDI_ERR: HGDIOBJ = (-1isize) as HGDIOBJ;
+
+impl Surface {
+    unsafe fn release(&mut self) {
+        if !self.dc.is_null() && !self.old.is_null() && self.old != GDI_ERR {
+            SelectObject(self.dc, self.old);
+        }
+        if !self.bmp.is_null() {
+            DeleteObject(self.bmp);
+        }
+        if !self.dc.is_null() {
+            DeleteDC(self.dc);
+        }
+        self.dc = null_mut();
+        self.bmp = null_mut();
+        self.old = null_mut();
+        self.ptr = null_mut();
+        self.width = 0;
+        self.height = 0;
+    }
+    unsafe fn ensure(&mut self, screen: HDC, width: i32, height: i32) -> bool {
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        if self.width == width
+            && self.height == height
+            && !self.dc.is_null()
+            && !self.bmp.is_null()
+            && !self.ptr.is_null()
+        {
+            return true;
+        }
+        self.release();
+        let Some(next) = try_create_surface(screen, width, height) else {
+            return false;
+        };
+        *self = next;
+        true
+    }
+    unsafe fn ensure_at_least(&mut self, screen: HDC, width: i32, height: i32) -> bool {
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        if self.width >= width
+            && self.height >= height
+            && !self.dc.is_null()
+            && !self.bmp.is_null()
+            && !self.ptr.is_null()
+        {
+            return true;
+        }
+        let target_w = width.max(self.width).max(320);
+        let target_h = height.max(self.height).max(64);
+        self.ensure(screen, target_w, target_h)
+    }
+    fn as_canvas(&mut self, scale: f32) -> Canvas {
+        Canvas {
+            dc: self.dc,
+            ptr: self.ptr,
+            width: self.width,
+            height: self.height,
+            scale,
+        }
+    }
+}
+
+#[derive(Default)]
+struct FontCache {
+    entries: std::collections::HashMap<(i32, bool, bool), HFONT>,
+}
+
+impl Drop for FontCache {
+    fn drop(&mut self) {
+        unsafe {
+            for (_, f) in self.entries.drain() {
+                if !f.is_null() {
+                    DeleteObject(f as HGDIOBJ);
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static PANEL_SURFACE: std::cell::RefCell<Surface> = Default::default();
+    static MENU_SURFACE: std::cell::RefCell<Surface> = Default::default();
+    static TEXT_SURFACE: std::cell::RefCell<Surface> = Default::default();
+    static FONT_CACHE: std::cell::RefCell<FontCache> = Default::default();
+}
+
+unsafe fn cached_font(px_height: i32, bold: bool, ascii: bool) -> HFONT {
+    FONT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(&font) = cache.entries.get(&(px_height, bold, ascii)) {
+            return font;
+        }
+        let family = if ascii {
+            "Segoe UI"
+        } else {
+            "Microsoft YaHei UI"
+        };
+        let font = CreateFontW(
+            -px_height,
+            0,
+            0,
+            0,
+            if bold { 600 } else { 400 },
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            4, // ANTIALIASED_QUALITY (grayscale AA for clean alpha extraction)
+            0,
+            w(family).as_ptr(),
+        );
+        if !font.is_null() {
+            cache.entries.insert((px_height, bold, ascii), font);
+        }
+        font
+    })
+}
+
+unsafe fn try_create_surface(screen: HDC, width: i32, height: i32) -> Option<Surface> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let dc = CreateCompatibleDC(screen);
+    if dc.is_null() {
+        return None;
+    }
     let mut info: BITMAPINFO = zeroed();
     let v = &mut info.bmiHeader;
     v.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -1402,33 +1780,51 @@ unsafe fn canvas(h: HDC, width: i32, height: i32, scale: f32) -> (Canvas, HBITMA
     v.biBitCount = 32;
     let mut ptr = null_mut();
     let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+    if bmp.is_null() || ptr.is_null() {
+        if !bmp.is_null() {
+            DeleteObject(bmp);
+        }
+        DeleteDC(dc);
+        return None;
+    }
     let old = SelectObject(dc, bmp);
-    (
-        Canvas {
-            dc,
-            ptr: ptr.cast(),
-            width,
-            height,
-            scale,
-        },
+    if old.is_null() || old == GDI_ERR {
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        return None;
+    }
+    Some(Surface {
+        dc,
         bmp,
         old,
-    )
+        ptr: ptr.cast(),
+        width,
+        height,
+    })
 }
 
-pub unsafe fn render(s: &State, menu: bool) {
+pub unsafe fn render(s: &State, menu: bool) -> bool {
     let h = hwnd(if menu { s.menu } else { s.h });
+    if h.is_null() {
+        return false;
+    }
     let screen = GetDC(null_mut());
     if screen.is_null() {
-        return;
+        return false;
     }
     let (a, b) = if menu {
         (folders::MENU_W, s.menu_height())
     } else {
         (s.width, s.height)
     };
-    let (c, bmp, old) = canvas(screen, s.px(a), s.px(b), s.scale);
-    if !c.ptr.is_null() {
+    let (pw, ph) = (s.px(a), s.px(b));
+    let slot = if menu { &MENU_SURFACE } else { &PANEL_SURFACE };
+    let ok = slot.with(|cell| {
+        let mut surf = cell.borrow_mut();
+        if !surf.ensure(screen, pw, ph) {
+            return false;
+        }
+        let mut c = surf.as_canvas(s.scale);
         if menu {
             c.menu_body(s);
         } else {
@@ -1448,39 +1844,49 @@ pub unsafe fn render(s: &State, menu: bool) {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        UpdateLayeredWindow(h, screen, &dst_pt, &sz, c.dc, &src_pt, 0, &bf, ULW_ALPHA);
-        if s.demo && !menu {
+        let updated =
+            UpdateLayeredWindow(h, screen, &dst_pt, &sz, c.dc, &src_pt, 0, &bf, ULW_ALPHA) != 0;
+        if updated && s.demo && !menu {
             let buf =
                 std::slice::from_raw_parts(c.ptr.cast::<u8>(), (c.width * c.height * 4) as usize);
             let _ = std::fs::write("sample.bgra", buf);
         }
-    }
-    SelectObject(c.dc, old);
-    DeleteObject(bmp);
-    DeleteDC(c.dc);
+        updated
+    });
     ReleaseDC(null_mut(), screen);
+    ok
 }
 
 pub unsafe fn app_icon() -> HICON {
-    let (c, bmp, old) = canvas(null_mut(), 56, 56, 2.0);
-    if c.ptr.is_null() {
-        return CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION));
+    let fallback = || CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION));
+    let Some(mut surf) = try_create_surface(null_mut(), 56, 56) else {
+        return fallback();
+    };
+    {
+        let mut c = surf.as_canvas(2.0);
+        c.buf_mut().fill(0);
+        c.logo(0, 0);
     }
-    std::slice::from_raw_parts_mut(c.ptr, 56 * 56).fill(0);
-    c.logo(0, 0);
     GdiFlush();
-    SelectObject(c.dc, old);
+    if !surf.old.is_null() && surf.old != GDI_ERR {
+        SelectObject(surf.dc, surf.old);
+        surf.old = null_mut();
+    }
     let mask = CreateBitmap(56, 56, 1, 1, null());
+    if mask.is_null() {
+        return fallback();
+    }
     let icon = CreateIconIndirect(&ICONINFO {
         fIcon: 1,
         xHotspot: 0,
         yHotspot: 0,
         hbmMask: mask,
-        hbmColor: bmp,
+        hbmColor: surf.bmp,
     });
     DeleteObject(mask);
-    DeleteObject(bmp);
-    DeleteDC(c.dc);
+    if icon.is_null() {
+        return fallback();
+    }
     icon
 }
 
@@ -1520,7 +1926,7 @@ mod tests {
     fn card_cache_respects_scale_and_selection() {
         for scale in [1.0, 2.25, 1.0] {
             let mut pixels = vec![0u32; 600 * 420];
-            let c = Canvas {
+            let mut c = Canvas {
                 dc: null_mut(),
                 scale,
                 ptr: pixels.as_mut_ptr(),
@@ -1544,7 +1950,7 @@ mod tests {
     #[test]
     fn fast_fill_and_stroke_round_grad() {
         let mut pixels = vec![0u32; 240 * 180];
-        let c = Canvas {
+        let mut c = Canvas {
             dc: null_mut(),
             scale: 1.0,
             ptr: pixels.as_mut_ptr(),
@@ -1587,7 +1993,7 @@ mod tests {
     #[test]
     fn backdrop_preserves_translucent_alpha() {
         let mut pixels = vec![0u32; 300 * 200];
-        let c = Canvas {
+        let mut c = Canvas {
             dc: null_mut(),
             scale: 1.0,
             ptr: pixels.as_mut_ptr(),
@@ -1604,7 +2010,7 @@ mod tests {
             let g = (center >> 8) & 255;
             let b = center & 255;
             // Fallback backdrop without capture must stay translucent (~40..90)
-            assert!(a >= 35 && a <= 95, "unexpected center alpha: {a}");
+            assert!((35..=95).contains(&a), "unexpected center alpha: {a}");
             // Premultiplied RGB channels must not exceed alpha
             assert!(
                 r <= a && g <= a && b <= a,
@@ -1641,7 +2047,7 @@ mod tests {
 
         let (w, h) = (300usize, 200usize);
         let mut pixels = vec![0u32; w * h];
-        let c = Canvas {
+        let mut c = Canvas {
             dc: null_mut(),
             scale: 1.0,
             ptr: pixels.as_mut_ptr(),
@@ -1661,6 +2067,36 @@ mod tests {
             // Over blue stripe: B dominates R and G
             let pb = pixels[100 * w + 260];
             assert!((pb & 255) > ((pb >> 16) & 255) + 40);
+        }
+    }
+
+    #[test]
+    fn surface_failure_paths_and_render_return_false_without_gdi_leaks() {
+        unsafe {
+            let screen = GetDC(null_mut());
+            assert!(!screen.is_null());
+            let before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            assert!(try_create_surface(screen, 0, 0).is_none());
+            assert!(try_create_surface(screen, -10, 20).is_none());
+            let mut surf = Surface::default();
+            for (w, h) in [(120, 80), (240, 140), (120, 80), (0, 0)] {
+                let ok = surf.ensure(screen, w, h);
+                assert_eq!(ok, w > 0 && h > 0);
+            }
+            surf.release();
+            let after = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            ReleaseDC(null_mut(), screen);
+            assert_eq!(before, after, "GDI object count grew: {before} -> {after}");
+
+            // Rendering to an invalid/null HWND must return false.
+            let s = State {
+                width: 240,
+                height: 160,
+                scale: 1.0,
+                ..Default::default()
+            };
+            assert!(!render(&s, false));
+            assert!(!render(&s, true));
         }
     }
 }

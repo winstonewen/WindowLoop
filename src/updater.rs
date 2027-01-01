@@ -1,10 +1,7 @@
 use super::*;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::{
-    Networking::WinHttp::*,
-    Security::Cryptography::*,
-};
+use windows_sys::Win32::{Networking::WinHttp::*, Security::Cryptography::*};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_RELEASE_URL: &str =
@@ -99,11 +96,11 @@ fn sibling_paths(exe: &Path) -> (PathBuf, PathBuf, PathBuf) {
     )
 }
 
-pub fn cleanup_old_exe() {
-    let Ok(exe) = std::env::current_exe() else {
+fn cleanup_staged_for(exe: &Path, is_primary: bool) {
+    if !is_primary {
         return;
-    };
-    let (part, staged, old) = sibling_paths(&exe);
+    }
+    let (part, staged, old) = sibling_paths(exe);
     let _ = std::fs::remove_file(&part);
     let _ = std::fs::remove_file(&staged);
     for _ in 0..10 {
@@ -114,35 +111,72 @@ pub fn cleanup_old_exe() {
     }
 }
 
-pub fn apply_and_restart() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let (_, staged, old) = sibling_paths(&exe);
-    if !staged.exists() {
-        return Err(i18n::tr("未找到已下载的更新文件。", "Staged update file not found.").into());
+pub fn cleanup_old_exe(is_primary: bool) {
+    if !is_primary {
+        return;
     }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    cleanup_staged_for(&exe, true);
+}
+
+fn validate_staged_exe(staged: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(staged).map_err(|_| {
+        i18n::tr("未找到已下载的更新文件。", "Staged update file not found.").to_string()
+    })?;
+    let len = meta.len() as usize;
+    if !meta.is_file() || !(MIN_EXE_BYTES..=MAX_EXE_BYTES).contains(&len) {
+        return Err("staged update file has invalid size".into());
+    }
+    let mut header = [0u8; 2];
+    let mut file = std::fs::File::open(staged).map_err(|e| format!("open staged exe: {e}"))?;
+    use std::io::Read;
+    file.read_exact(&mut header)
+        .map_err(|e| format!("read staged exe header: {e}"))?;
+    if &header != b"MZ" {
+        return Err("staged update file is not a valid Windows executable".into());
+    }
+    Ok(())
+}
+
+fn apply_staged_for<F>(exe: &Path, spawn_fn: F) -> Result<(), String>
+where
+    F: FnOnce(&Path) -> std::io::Result<()>,
+{
+    let (_, staged, old) = sibling_paths(exe);
+    validate_staged_exe(&staged)?;
     let _ = std::fs::remove_file(&old);
-    std::fs::rename(&exe, &old).map_err(|e| format!("rename current exe: {e}"))?;
-    if let Err(e) = std::fs::rename(&staged, &exe) {
-        let _ = std::fs::rename(&old, &exe);
+    std::fs::rename(exe, &old).map_err(|e| format!("rename current exe: {e}"))?;
+    if let Err(e) = std::fs::rename(&staged, exe) {
+        let _ = std::fs::rename(&old, exe);
         return Err(format!("promote new exe: {e}"));
     }
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg("--wait-pid").arg(std::process::id().to_string());
-    if let Some(dir) = exe.parent() {
-        cmd.current_dir(dir);
-    }
-    if let Err(e) = cmd.spawn() {
+    if let Err(e) = spawn_fn(exe) {
         // Restore previous binary if launching the updated one fails.
-        let _ = std::fs::rename(&exe, &staged);
-        let _ = std::fs::rename(&old, &exe);
+        let _ = std::fs::rename(exe, &staged);
+        let _ = std::fs::rename(&old, exe);
         return Err(format!("launch updated exe: {e}"));
     }
     Ok(())
 }
 
+pub fn apply_and_restart() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    apply_staged_for(&exe, |path| {
+        let mut cmd = std::process::Command::new(path);
+        cmd.arg("--wait-pid").arg(std::process::id().to_string());
+        if let Some(dir) = path.parent() {
+            cmd.current_dir(dir);
+        }
+        cmd.spawn().map(|_| ())
+    })
+}
+
 fn check_and_stage() -> Result<Option<String>, String> {
     let json_bytes = http_get(LATEST_RELEASE_URL, MAX_META_BYTES)?;
-    let json = std::str::from_utf8(&json_bytes).map_err(|_| "invalid UTF-8 response".to_string())?;
+    let json =
+        std::str::from_utf8(&json_bytes).map_err(|_| "invalid UTF-8 response".to_string())?;
     let release = parse_release_json(json)
         .ok_or_else(|| "unable to parse GitHub release metadata".to_string())?;
     if !is_newer(&release.tag, CURRENT_VERSION) {
@@ -288,9 +322,7 @@ impl<'a> JsonCursor<'a> {
                 _ => {
                     // Copy UTF-8 bytes directly.
                     let start = self.i - 1;
-                    while self.i < self.b.len()
-                        && self.b[self.i] != b'"'
-                        && self.b[self.i] != b'\\'
+                    while self.i < self.b.len() && self.b[self.i] != b'"' && self.b[self.i] != b'\\'
                     {
                         self.i += 1;
                     }
@@ -350,7 +382,10 @@ impl<'a> JsonCursor<'a> {
             }
             _ => {
                 while self.i < self.b.len()
-                    && !matches!(self.b[self.i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                    && !matches!(
+                        self.b[self.i],
+                        b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                    )
                 {
                     self.i += 1;
                 }
@@ -527,16 +562,7 @@ fn http_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         let _req = WinHttpGuard(req);
 
         let headers = w("Accept: application/vnd.github+json\r\n");
-        if WinHttpSendRequest(
-            req,
-            headers.as_ptr(),
-            u32::MAX,
-            null(),
-            0,
-            0,
-            0,
-        ) == 0
-        {
+        if WinHttpSendRequest(req, headers.as_ptr(), u32::MAX, null(), 0, 0, 0) == 0 {
             return Err(format!("WinHttpSendRequest failed ({})", GetLastError()));
         }
         if WinHttpReceiveResponse(req, null_mut()) == 0 {
@@ -703,7 +729,92 @@ mod tests {
             parse_sha256sums(&sums, "WindowLoop.exe").as_deref(),
             Some(expected)
         );
-        assert_eq!(parse_sha256sums("notahash WindowLoop.exe", "WindowLoop.exe"), None);
+        assert_eq!(
+            parse_sha256sums("notahash WindowLoop.exe", "WindowLoop.exe"),
+            None
+        );
+    }
+
+    #[test]
+    fn duplicate_instance_never_deletes_staged_update_and_missing_new_fails_safely() {
+        let dir = std::env::temp_dir().join(format!(
+            "windowloop-updater-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("WindowLoop.exe");
+        let (part, staged, old) = sibling_paths(&exe);
+        let orig_bytes = vec![b'M', b'Z', 1, 2, 3, 4];
+        let mut valid_new = vec![0u8; MIN_EXE_BYTES];
+        valid_new[0] = b'M';
+        valid_new[1] = b'Z';
+        valid_new[2] = 9;
+        std::fs::write(&exe, &orig_bytes).unwrap();
+        std::fs::write(&part, b"partial").unwrap();
+        std::fs::write(&staged, &valid_new).unwrap();
+        std::fs::write(&old, b"old").unwrap();
+
+        // Duplicate instance (is_primary = false) must never remove staged or partial files.
+        cleanup_staged_for(&exe, false);
+        assert!(part.exists());
+        assert!(staged.exists());
+        assert!(old.exists());
+
+        // Spawn failure rolls back both exe and staged file without losing the running binary.
+        let err = apply_staged_for(&exe, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "spawn denied",
+            ))
+        });
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), orig_bytes);
+        assert_eq!(std::fs::read(&staged).unwrap(), valid_new);
+        assert!(!old.exists());
+
+        // Primary instance cleanup removes staged/partial/old files.
+        cleanup_staged_for(&exe, true);
+        assert!(!part.exists());
+        assert!(!staged.exists());
+        assert!(!old.exists());
+
+        // Missing .new fails cleanly before touching current exe or spawning.
+        let mut spawned = false;
+        let missing = apply_staged_for(&exe, |_| {
+            spawned = true;
+            Ok(())
+        });
+        assert!(missing.is_err());
+        assert!(!spawned);
+        assert_eq!(std::fs::read(&exe).unwrap(), orig_bytes);
+
+        // Invalid (corrupt/small) .new also fails safely.
+        std::fs::write(&staged, b"bad").unwrap();
+        let bad = apply_staged_for(&exe, |_| {
+            spawned = true;
+            Ok(())
+        });
+        assert!(bad.is_err());
+        assert!(!spawned);
+        assert_eq!(std::fs::read(&exe).unwrap(), orig_bytes);
+
+        // Valid .new + successful spawn replaces exe and moves previous binary to .old.
+        std::fs::write(&staged, &valid_new).unwrap();
+        let ok = apply_staged_for(&exe, |_| {
+            spawned = true;
+            Ok(())
+        });
+        assert!(ok.is_ok());
+        assert!(spawned);
+        assert_eq!(std::fs::read(&exe).unwrap(), valid_new);
+        assert_eq!(std::fs::read(&old).unwrap(), orig_bytes);
+        assert!(!staged.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -716,8 +827,7 @@ mod tests {
         assert!(rel.exe_url.starts_with(ALLOWED_DOWNLOAD_PREFIX));
         assert!(rel.sums_url.starts_with(ALLOWED_DOWNLOAD_PREFIX));
         let sums = http_get(&rel.sums_url, 64 * 1024).unwrap();
-        let expected =
-            parse_sha256sums(std::str::from_utf8(&sums).unwrap(), ASSET_EXE).unwrap();
+        let expected = parse_sha256sums(std::str::from_utf8(&sums).unwrap(), ASSET_EXE).unwrap();
         let exe = http_get(&rel.exe_url, MAX_EXE_BYTES).unwrap();
         assert!(exe.len() >= MIN_EXE_BYTES && exe.starts_with(b"MZ"));
         let actual = sha256_hex(&exe).unwrap();

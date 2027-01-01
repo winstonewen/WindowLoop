@@ -1,7 +1,7 @@
 use super::*;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
-    Pin(usize),
+    Pin(usize, bool),
     Create(usize),
     Join(usize, u32),
     Remove(usize, u32),
@@ -33,18 +33,16 @@ impl State {
     }
     pub fn context_actions(&self, i: usize) -> Vec<(String, Action)> {
         let id = self.ids[i];
-        let mut list = Vec::new();
-        if !self.order.ignore_pins {
-            list.push((
-                if self.order.pinned(id) {
-                    i18n::tr("取消固定", "Unpin")
-                } else {
-                    i18n::tr("固定此位置", "Pin here")
-                }
-                .to_owned(),
-                Pin(id),
-            ));
-        }
+        let pinned = self.order.pinned(id);
+        let mut list = vec![(
+            if pinned {
+                i18n::tr("取消固定", "Unpin")
+            } else {
+                i18n::tr("固定此位置", "Pin here")
+            }
+            .to_owned(),
+            Pin(id, !pinned),
+        )];
         if self.features.on(Folders) {
             let n = self.order.folder(id);
             if n == 0 {
@@ -54,10 +52,7 @@ impl State {
                     list.push((format!("{prefix}  {name}"), Join(id, k)));
                 }
             } else {
-                list.push((
-                    i18n::tr("解散文件夹", "Ungroup Folder").into(),
-                    Dissolve(n),
-                ));
+                list.push((i18n::tr("解散文件夹", "Ungroup Folder").into(), Dissolve(n)));
                 for (idx, slot) in self.order.slots.iter().enumerate() {
                     if slot.folder == n {
                         let prefix = i18n::tr("移出", "Remove");
@@ -109,26 +104,48 @@ impl State {
     pub unsafe fn manage(&mut self, action: Action) {
         let selected = self.ids.get(self.sel).copied().unwrap_or(0);
         let mut focus = selected;
+        let mut order_dirty = false;
         let changed = match action {
-            Pin(id) => {
+            Pin(id, pin) => {
                 focus = id;
-                self.order.toggle(id)
+                if self.order.ignore_pins {
+                    self.features.set(PinMru, false);
+                    self.ini_dirty = true;
+                    self.order.ignore_pins = false;
+                    self.order.sort_recent = false;
+                    order_dirty = self.order.set_pin(id, pin);
+                    self.order.normalize();
+                    self.backdrop.borrow_mut().clear();
+                    true
+                } else {
+                    order_dirty = self.order.set_pin(id, pin);
+                    order_dirty
+                }
             }
             _ if !self.features.on(Folders) => false,
             Create(id) => {
                 focus = id;
-                self.order.create_folder(id)
+                order_dirty = self.order.create_folder(id);
+                order_dirty
             }
             Join(id, n) => {
                 focus = id;
-                self.order.join(id, n)
+                order_dirty = self.order.join(id, n);
+                order_dirty
             }
             Merge(a, b) => {
                 focus = b;
-                self.order.merge(a, b)
+                order_dirty = self.order.merge(a, b);
+                order_dirty
             }
-            Remove(i, n) => self.order.remove_member(i, n),
-            Dissolve(n) => self.order.dissolve(n),
+            Remove(i, n) => {
+                order_dirty = self.order.remove_member(i, n);
+                order_dirty
+            }
+            Dissolve(n) => {
+                order_dirty = self.order.dissolve(n);
+                order_dirty
+            }
             More => return,
         };
         if !changed {
@@ -142,16 +159,14 @@ impl State {
             .unwrap_or_else(|| self.sel.min(self.ids.len().saturating_sub(1)));
         self.hover = None;
         self.hover_close = None;
-        self.changed = true;
-        self.persist();
+        if order_dirty {
+            self.changed = true;
+        }
         if self.shown {
             self.editing = true;
             self.previews();
-        } else if self.error {
-            notify(i18n::tr(
-                "文件夹或排序保存失败，请检查定序目录写入权限。",
-                "Unable to save folders or order. Please check write permissions for the WindowLoop directory.",
-            ));
+        } else {
+            self.persist_and_notify();
         }
     }
 }
@@ -163,9 +178,11 @@ mod tests {
 
     #[test]
     fn menu_and_drop_zones() {
-        let mut s = State::default();
-        s.cols = 3;
-        s.rows = 1;
+        let mut s = State {
+            cols: 3,
+            rows: 1,
+            ..Default::default()
+        };
         s.update(
             (1..=3)
                 .map(|id| Item {
@@ -202,6 +219,119 @@ mod tests {
         assert_eq!(s.menu_rows().last().unwrap().1, More);
         s.menu_page = 2;
         assert_eq!(s.menu_rows()[0].1, Dissolve(10));
+    }
+
+    #[test]
+    fn pin_in_recent_mode_switches_to_fixed_order_and_pins() {
+        let mut s = State {
+            demo: true,
+            ..Default::default()
+        };
+        s.update(
+            (1..=3)
+                .map(|id| Item {
+                    id,
+                    title: format!("App {id}"),
+                    key: format!("app{id}"),
+                    icon: 0,
+                })
+                .collect(),
+        );
+        // Pin card 1 first, then enable global recent-sorting mode.
+        s.order.toggle(1);
+        s.features.set(PinMru, true);
+        s.apply_features();
+        assert!(s.order.ignore_pins);
+        // Right-click menu still exposes explicit Pin(id, true) action in recent-sorting mode.
+        assert_eq!(s.context_actions(0)[0].1, Pin(s.ids[0], true));
+        assert_eq!(s.context_actions(2)[0].1, Pin(s.ids[2], true));
+
+        // Clicking Pin on unpinned card 3 exits recent mode and pins card 3.
+        unsafe { s.manage(Pin(3, true)) };
+        assert!(!s.features.on(PinMru));
+        assert!(!s.order.ignore_pins);
+        assert!(!s.order.sort_recent);
+        assert!(s.order.pinned(3));
+        assert!(s.order.pinned(1));
+
+        // Re-enable recent mode and click Pin on already-pinned card 1:
+        // must exit recent mode and keep card 1 pinned (never accidentally unpin it).
+        s.features.set(PinMru, true);
+        s.apply_features();
+        unsafe { s.manage(Pin(1, true)) };
+        assert!(!s.features.on(PinMru));
+        assert!(!s.order.ignore_pins);
+        assert!(s.order.pinned(1));
+    }
+
+    #[test]
+    fn mixed_pin_folder_pin_here_in_recent_mode_pins_all_members() {
+        let mut s = State {
+            demo: true,
+            ..Default::default()
+        };
+        s.update(
+            (1..=3)
+                .map(|id| Item {
+                    id,
+                    title: format!("App {id}"),
+                    key: format!("app{id}"),
+                    icon: 0,
+                })
+                .collect(),
+        );
+        // A=1 is pinned, C=3 is unpinned.
+        assert!(s.order.set_pin(1, true));
+        s.features.set(PinMru, true);
+        s.apply_features();
+        // Drag pinned A(1) into unpinned C(3) to form a folder in recent mode.
+        unsafe { s.manage(Merge(1, 3)) };
+        let folder_idx = s.ids.iter().position(|&id| id == 3).unwrap();
+        // Context menu on C shows "Pin here" with explicit target state true.
+        assert_eq!(s.context_actions(folder_idx)[0].1, Pin(3, true));
+        // Clicking "Pin here" must pin BOTH A(1) and C(3) and exit recent mode.
+        unsafe { s.manage(s.context_actions(folder_idx)[0].1) };
+        assert!(!s.features.on(PinMru));
+        assert!(!s.order.ignore_pins);
+        assert!(!s.order.sort_recent);
+        assert!(s.order.pinned(1));
+        assert!(s.order.pinned(3));
+        assert_eq!(s.order.folder(1), s.order.folder(3));
+        assert_ne!(s.order.folder(3), 0);
+    }
+
+    #[test]
+    fn pin_new_card_in_recent_mode_keeps_existing_pinned_order() {
+        let mut s = State {
+            demo: true,
+            ..Default::default()
+        };
+        s.update(
+            (1..=3)
+                .map(|id| Item {
+                    id,
+                    title: format!("App {id}"),
+                    key: format!("app{id}"),
+                    icon: 0,
+                })
+                .collect(),
+        );
+        assert!(s.order.set_pin(1, true));
+        assert!(s.order.set_pin(2, true));
+        s.ids = s.order.active();
+        assert_eq!(s.ids, [1, 2, 3]);
+
+        // Recent order is [2, 1, 3].
+        s.recent = vec![2, 1, 3];
+        s.features.set(PinMru, true);
+        s.apply_features();
+        assert_eq!(s.ids, [2, 1, 3]);
+
+        // Pin card 3 in recent mode -> exits recent mode with original pinned order preserved: [1, 2, 3].
+        unsafe { s.manage(Pin(3, true)) };
+        assert!(!s.features.on(PinMru));
+        assert_eq!(s.ids, [1, 2, 3]);
+        assert!(s.order.pinned(1) && s.order.pinned(2) && s.order.pinned(3));
     }
 
     // Manually run with --ignored --exact folders::tests::restore_folder.

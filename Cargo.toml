@@ -1,6 +1,6 @@
 [package]
 name = "WindowLoop"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 description = "Ultra-fast Liquid Glass Alt+Tab window switcher for Windows 11 with window folders, pinning, and fixed ordering."
 license = "MIT"

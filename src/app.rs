@@ -132,7 +132,12 @@ unsafe fn tray_menu(s: &mut State) {
         w(i18n::tr("检查更新", "Check for Updates")).as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(menu, MF_STRING, 4, w(i18n::tr("退出定序", "Quit WindowLoop")).as_ptr());
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        4,
+        w(i18n::tr("退出定序", "Quit WindowLoop")).as_ptr(),
+    );
     let h = hwnd(s.tray_host);
     SetForegroundWindow(h);
     let result = TrackPopupMenu(
@@ -192,7 +197,6 @@ unsafe fn run() {
         if let Some(pid) = updater::parse_wait_pid() {
             updater::wait_for_pid(pid);
         }
-        updater::cleanup_old_exe();
     }
     let name = w("Loop.Panel.RS");
     let existing = FindWindowW(name.as_ptr(), w("定序").as_ptr());
@@ -224,6 +228,8 @@ unsafe fn run() {
             }
             return;
         }
+        // Only the confirmed primary instance holding the mutex may clean staged update files.
+        updater::cleanup_old_exe(!instance.is_null());
     }
     let mut c: WNDCLASSW = zeroed();
     c.lpfnWndProc = Some(proc);
@@ -299,7 +305,6 @@ unsafe fn run() {
         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
     );
     std::thread::spawn(|| hook());
-    let mut apply_update = false;
     let mut m: MSG = zeroed();
     while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
         let menu = m.hwnd == hwnd(s.menu);
@@ -373,9 +378,10 @@ unsafe fn run() {
                     KillTimer(hwnd(s.h), 1);
                 } else {
                     s.reveal();
-                    if ALT_ASYNC_OK.load(SeqCst) && !down(VK_MENU) {
-                        HELD.store(false, SeqCst);
-                        s.finish(true)
+                    match s.watchdog_tick() {
+                        panel::WatchdogAction::Commit => s.finish(true),
+                        panel::WatchdogAction::Cancel => s.finish(false),
+                        panel::WatchdogAction::Wait => {}
                     }
                 }
             }
@@ -388,6 +394,11 @@ unsafe fn run() {
             WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN => {
                 let (x, y) = coords(&s, m.lParam);
                 s.mouse(menu, m.message, x, y);
+            }
+            WM_MOUSELEAVE => {
+                if menu {
+                    s.on_menu_leave();
+                }
             }
             WM_MOUSEWHEEL => {
                 if s.shown && s.menu_at.is_none() {
@@ -436,8 +447,25 @@ unsafe fn run() {
             && s.restoring.is_none()
             && s.pending.is_none()
         {
-            apply_update = true;
-            break;
+            let manual = s.update_ready.take().unwrap_or(false);
+            if s.changed || s.ini_dirty {
+                s.persist();
+            }
+            match updater::apply_and_restart() {
+                Ok(()) => break,
+                Err(err) => {
+                    if manual {
+                        let msg = if i18n::is_zh() {
+                            format!("自动更新替换失败，请检查程序目录写入权限：\n{err}")
+                        } else {
+                            format!(
+                                "Failed to apply the downloaded update. Please check write permissions:\n{err}"
+                            )
+                        };
+                        notify(&msg);
+                    }
+                }
+            }
         }
     }
     ENABLED.store(false, SeqCst);
@@ -445,6 +473,9 @@ unsafe fn run() {
         UnhookWinEvent(fg_hook);
     }
     s.finish(false);
+    if s.changed || s.ini_dirty {
+        s.persist();
+    }
     KillTimer(hwnd(s.h), TIMER_TRAY_RETRY);
     KillTimer(hwnd(s.h), TIMER_UPDATE_CHECK);
     if s.tray_ready {
@@ -457,19 +488,6 @@ unsafe fn run() {
     if !instance.is_null() {
         CloseHandle(instance);
     }
-    if apply_update {
-        let manual = s.update_ready.unwrap_or(false);
-        if let Err(err) = updater::apply_and_restart() {
-            if manual {
-                let msg = if i18n::is_zh() {
-                    format!("自动更新替换失败，请检查程序目录写入权限：\n{err}")
-                } else {
-                    format!("Failed to apply the downloaded update. Please check write permissions:\n{err}")
-                };
-                notify(&msg);
-            }
-        }
-    }
 }
 unsafe fn verify(s: &mut State) {
     let count = scan().len();
@@ -477,7 +495,14 @@ unsafe fn verify(s: &mut State) {
     let demo_names = if i18n::is_zh() {
         ["浏览器", "日历", "工作笔记", "项目资料", "照片", "音乐"]
     } else {
-        ["Browser", "Calendar", "Notes", "Project Docs", "Photos", "Music"]
+        [
+            "Browser",
+            "Calendar",
+            "Notes",
+            "Project Docs",
+            "Photos",
+            "Music",
+        ]
     };
     s.update(
         demo_names
@@ -703,8 +728,10 @@ mod app_tests {
             );
 
             // 7. in_modal guard prevents re-entering tray_menu
-            let mut s = State::default();
-            s.in_modal = true;
+            let mut s = State {
+                in_modal: true,
+                ..Default::default()
+            };
             tray_menu(&mut s);
             assert!(s.in_modal);
 
@@ -738,7 +765,11 @@ mod app_tests {
             k.vkCode = VK_TAB as u32;
             k.flags = 0;
             assert_eq!(
-                keys(0, WM_KEYDOWN as usize, (&k as *const KBDLLHOOKSTRUCT) as isize),
+                keys(
+                    0,
+                    WM_KEYDOWN as usize,
+                    (&k as *const KBDLLHOOKSTRUCT) as isize
+                ),
                 0
             );
             assert!(!HELD.load(SeqCst));
@@ -747,11 +778,19 @@ mod app_tests {
             // 9b. Stale LLKHF_ALTDOWN on WM_KEYDOWN or without observed Alt must never trigger.
             k.flags = LLKHF_ALTDOWN;
             assert_eq!(
-                keys(0, WM_KEYDOWN as usize, (&k as *const KBDLLHOOKSTRUCT) as isize),
+                keys(
+                    0,
+                    WM_KEYDOWN as usize,
+                    (&k as *const KBDLLHOOKSTRUCT) as isize
+                ),
                 0
             );
             assert_eq!(
-                keys(0, WM_SYSKEYDOWN as usize, (&k as *const KBDLLHOOKSTRUCT) as isize),
+                keys(
+                    0,
+                    WM_SYSKEYDOWN as usize,
+                    (&k as *const KBDLLHOOKSTRUCT) as isize
+                ),
                 0
             );
             assert!(!HELD.load(SeqCst));
@@ -762,7 +801,11 @@ mod app_tests {
             k.vkCode = VK_TAB as u32;
             k.flags = 0;
             assert_eq!(
-                keys(0, WM_KEYDOWN as usize, (&k as *const KBDLLHOOKSTRUCT) as isize),
+                keys(
+                    0,
+                    WM_KEYDOWN as usize,
+                    (&k as *const KBDLLHOOKSTRUCT) as isize
+                ),
                 0
             );
             assert!(!LALT_DOWN.load(SeqCst));
@@ -771,16 +814,28 @@ mod app_tests {
             // 9d. Real Alt + Shift + Tab triggers even when GetAsyncKeyState returns 0.
             k.vkCode = VK_LMENU as u32;
             k.flags = 0;
-            keys(0, WM_SYSKEYDOWN as usize, (&k as *const KBDLLHOOKSTRUCT) as isize);
+            keys(
+                0,
+                WM_SYSKEYDOWN as usize,
+                (&k as *const KBDLLHOOKSTRUCT) as isize,
+            );
             assert!(LALT_DOWN.load(SeqCst));
             k.vkCode = VK_LSHIFT as u32;
             k.flags = LLKHF_ALTDOWN;
-            keys(0, WM_SYSKEYDOWN as usize, (&k as *const KBDLLHOOKSTRUCT) as isize);
+            keys(
+                0,
+                WM_SYSKEYDOWN as usize,
+                (&k as *const KBDLLHOOKSTRUCT) as isize,
+            );
             assert!(SHIFT_DOWN.load(SeqCst));
             k.vkCode = VK_TAB as u32;
             k.flags = LLKHF_ALTDOWN;
             assert_eq!(
-                keys(0, WM_SYSKEYDOWN as usize, (&k as *const KBDLLHOOKSTRUCT) as isize),
+                keys(
+                    0,
+                    WM_SYSKEYDOWN as usize,
+                    (&k as *const KBDLLHOOKSTRUCT) as isize
+                ),
                 1
             );
             assert!(HELD.load(SeqCst));
@@ -791,7 +846,11 @@ mod app_tests {
             k.vkCode = VK_ESCAPE as u32;
             k.flags = 0;
             assert_eq!(
-                keys(0, WM_KEYDOWN as usize, (&k as *const KBDLLHOOKSTRUCT) as isize),
+                keys(
+                    0,
+                    WM_KEYDOWN as usize,
+                    (&k as *const KBDLLHOOKSTRUCT) as isize
+                ),
                 1
             );
             assert!(!HELD.load(SeqCst));

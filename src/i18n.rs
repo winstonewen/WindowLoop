@@ -95,8 +95,7 @@ mod tests {
         assert_eq!(parse("en"), Some(Lang::En));
         assert_eq!(parse("en-US"), Some(Lang::En));
         assert_eq!(parse("auto"), None);
-        let path =
-            std::env::temp_dir().join(format!("WindowLoop-lang-{}.ini", std::process::id()));
+        let path = std::env::temp_dir().join(format!("WindowLoop-lang-{}.ini", std::process::id()));
         std::fs::write(&path, "[features]\r\nlang=en\r\n").unwrap();
         init(&path);
         assert_eq!(ini_override_line(), "lang=en\r\n");

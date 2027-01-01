@@ -13,6 +13,7 @@ pub struct Order {
     pub expand: bool,
     pub ignore_pins: bool,
     pub sort_recent: bool,
+    recent_order: Vec<usize>,
 }
 impl Order {
     pub fn load(p: &Path) -> Self {
@@ -82,6 +83,19 @@ impl Order {
     pub fn normalize(&mut self) {
         if self.ignore_pins {
             return;
+        }
+        let pinned_folders: std::collections::HashSet<u32> = self
+            .slots
+            .iter()
+            .filter(|s| s.folder != 0 && s.pin)
+            .map(|s| s.folder)
+            .collect();
+        if !pinned_folders.is_empty() {
+            for s in &mut self.slots {
+                if pinned_folders.contains(&s.folder) {
+                    s.pin = true;
+                }
+            }
         }
         let mut pinned = Vec::with_capacity(self.slots.len());
         let mut unpinned = Vec::with_capacity(self.slots.len());
@@ -231,69 +245,104 @@ impl Order {
     }
     pub fn active(&self) -> Vec<usize> {
         let mut seen = std::collections::HashSet::new();
-        self.slots
+        let base: Vec<usize> = self
+            .slots
             .iter()
             .filter(|s| s.id != 0 && (self.expand || s.folder == 0 || seen.insert(s.folder)))
             .map(|s| s.id)
-            .collect()
+            .collect();
+        if !self.sort_recent {
+            return base;
+        }
+        let mut out = Vec::with_capacity(base.len());
+        for &raw in &self.recent_order {
+            let leader = self.leader(raw);
+            if leader != 0 && base.contains(&leader) && !out.contains(&leader) {
+                out.push(leader);
+            }
+        }
+        for id in base {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
     }
     pub fn pinned(&self, id: usize) -> bool {
         !self.ignore_pins && self.slots.iter().any(|s| s.id == id && s.pin)
     }
-    pub fn toggle(&mut self, id: usize) -> bool {
+    pub fn set_pin(&mut self, id: usize, pin: bool) -> bool {
         if self.ignore_pins {
             return false;
         }
         let folder = self.folder(id);
         if folder != 0 {
-            let pin = !self.pinned(self.leader(id));
+            let any_member = self.slots.iter().any(|s| s.folder == folder);
+            if !any_member {
+                return false;
+            }
+            if self
+                .slots
+                .iter()
+                .filter(|s| s.folder == folder)
+                .all(|s| s.pin == pin)
+            {
+                self.normalize();
+                return false;
+            }
             let (mut group, rest): (Vec<_>, Vec<_>) =
                 self.slots.drain(..).partition(|s| s.folder == folder);
             for s in &mut group {
                 s.pin = pin;
             }
             self.slots = rest;
-            self.slots.splice(self.pin_end()..self.pin_end(), group);
+            self.normalize();
+            let target = self.pin_end();
+            self.slots.splice(target..target, group);
             return true;
         }
         let Some(idx) = self.slots.iter().position(|s| s.id == id) else {
             return false;
         };
+        if self.slots[idx].pin == pin {
+            self.normalize();
+            return false;
+        }
         let mut slot = self.slots.remove(idx);
-        slot.pin = !slot.pin;
+        slot.pin = pin;
         self.normalize();
         let target = self.pin_end();
         self.slots.insert(target, slot);
         true
     }
+    #[cfg(test)]
+    pub fn toggle(&mut self, id: usize) -> bool {
+        if self.ignore_pins {
+            return false;
+        }
+        let target = !self.pinned(self.leader(id));
+        self.set_pin(id, target)
+    }
     pub fn promote_unpinned(&mut self, id: usize) -> bool {
         if !self.sort_recent {
             return false;
         }
-        let id = self.leader(id);
-        let before: Vec<usize> = self.active();
-        self.normalize();
-        let Some(idx) = self.slots.iter().position(|s| s.id == id) else {
-            return self.active() != before;
-        };
-        let pinned = self.pinned(id);
-        let group = self.folder(id);
-        if group != 0 {
-            let ignore = self.ignore_pins;
-            let (moving, rest): (Vec<_>, Vec<_>) = self.slots.drain(..).partition(|s| {
-                s.id == id || (s.folder == group && (ignore || s.pin == pinned))
-            });
-            self.slots = rest;
-            let at = if pinned { 0 } else { self.pin_end() };
-            self.slots.splice(at..at, moving);
-            return self.active() != before;
+        let leader = self.leader(id);
+        if leader == 0 || !self.slots.iter().any(|s| s.id == leader) {
+            return false;
         }
-        let target = if pinned { 0 } else { self.pin_end() };
-        if idx == target {
-            return self.active() != before;
+        let before = self.active();
+        let mut next = Vec::with_capacity(self.recent_order.len() + 1);
+        next.push(leader);
+        for &v in &self.recent_order {
+            if self.leader(v) != leader {
+                next.push(v);
+            }
         }
-        let slot = self.slots.remove(idx);
-        self.slots.insert(target, slot);
+        if next.len() > 128 {
+            next.truncate(128);
+        }
+        self.recent_order = next;
         self.active() != before
     }
     pub fn remove_live(&mut self, id: usize) -> bool {
@@ -305,6 +354,7 @@ impl Order {
         } else {
             self.slots.remove(idx);
         }
+        self.recent_order.retain(|&v| v != id);
         true
     }
     pub fn drag(&mut self, from: usize, to: usize) {
@@ -313,6 +363,13 @@ impl Order {
             return;
         };
         if a == b || self.pinned(a) != self.pinned(b) {
+            return;
+        }
+        if self.sort_recent {
+            let mut next = ids;
+            let moved = next.remove(from);
+            next.insert(to, moved);
+            self.recent_order = next;
             return;
         }
         let group = self.folder(a);
@@ -361,6 +418,21 @@ pub fn first_mru(
         return step(ids, current, -1);
     }
     let cur = order.leader(current);
+    // In fixed-order mode, always prioritize pinned anchor slots when present:
+    // not on 1st pinned -> 1st pinned; on 1st pinned -> 2nd pinned (or MRU/next if only 1 pinned).
+    let mut pinned = ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| order.pinned(**id))
+        .map(|(n, _)| n);
+    if let Some(first_pin) = pinned.next() {
+        if ids[first_pin] != cur {
+            return Some(first_pin);
+        }
+        if let Some(second_pin) = pinned.next() {
+            return Some(second_pin);
+        }
+    }
     for &raw in recent {
         let cand = order.leader(raw);
         if cand != 0 && cand != cur {
@@ -421,29 +493,40 @@ mod tests {
     fn first_mru_selects_previous_different_window_and_respects_folders() {
         let mut o = Order::default();
         o.sync(&live(&[1, 2, 3, 4]));
+        // With no pinned cards, fixed-order mode jumps highlight to previous MRU window.
+        let unpinned = o.active();
+        assert_eq!(first_mru(&o, &unpinned, 1, &[1, 3, 2], 1), Some(2));
+        assert_eq!(first_mru(&o, &unpinned, 3, &[3, 1, 2], 1), Some(0));
+        assert_eq!(first_mru(&o, &unpinned, 1, &[1, 99, 4, 2], 1), Some(3));
+        assert_eq!(first_mru(&o, &unpinned, 1, &[], 1), Some(1));
+
+        // With pinned cards, strict pinned anchor takes priority:
+        // not on 1st pinned -> 1st pinned; on 1st pinned -> 2nd pinned.
         o.toggle(1);
         o.toggle(2);
         o.toggle(3);
         let ids = o.active();
         assert_eq!(ids, [1, 2, 3, 4]);
+        assert_eq!(first_mru(&o, &ids, 1, &[1, 3, 2], 1), Some(1));
+        assert_eq!(first_mru(&o, &ids, 2, &[2, 3, 1], 1), Some(0));
+        assert_eq!(first_mru(&o, &ids, 3, &[3, 4, 2], 1), Some(0));
+        assert_eq!(first_mru(&o, &ids, 4, &[4, 3, 2], 1), Some(0));
 
-        // Ping-pong between slot 0 (id=1) and slot 2 (id=3) without disturbing fixed order.
-        assert_eq!(first_mru(&o, &ids, 1, &[1, 3, 2], 1), Some(2));
-        assert_eq!(first_mru(&o, &ids, 3, &[3, 1, 2], 1), Some(0));
+        // Single pinned card: from unpinned -> 1st pinned; from that 1st pinned -> previous unpinned.
+        o.toggle(2);
+        o.toggle(3);
+        let one_pin = o.active();
+        assert_eq!(one_pin, [1, 3, 2, 4]);
+        assert_eq!(first_mru(&o, &one_pin, 4, &[4, 2, 1], 1), Some(0));
+        assert_eq!(first_mru(&o, &one_pin, 1, &[1, 4, 2], 1), Some(3));
 
-        // Skips closed windows in MRU history and picks next live different window.
-        assert_eq!(first_mru(&o, &ids, 1, &[1, 99, 4, 2], 1), Some(3));
-
-        // Empty MRU falls back cleanly and never picks current when >= 2 windows exist.
-        assert_eq!(first_mru(&o, &ids, 1, &[], 1), Some(1));
-        assert_eq!(first_mru(&o, &ids, 3, &[], 1), Some(0));
-
-        // Folder members collapse to the same leader so Alt+Tab leaves the folder.
+        // Folder members collapse to the same pinned leader so Alt+Tab leaves the folder.
         assert!(o.merge(2, 1));
         let f_ids = o.active();
         assert_eq!(f_ids, [1, 3, 4]);
         assert_eq!(first_mru(&o, &f_ids, 2, &[2, 1, 4], 1), Some(2));
         assert_eq!(first_mru(&o, &f_ids, 2, &[2, 1], 1), Some(1));
+        assert_eq!(first_mru(&o, &f_ids, 4, &[4, 3, 1], 1), Some(0));
 
         // Reverse direction steps backwards from current.
         assert_eq!(first_mru(&o, &f_ids, 1, &[1, 4], -1), Some(2));
@@ -490,16 +573,75 @@ mod tests {
         assert_eq!(first_mru(&o, &ids, qq, &recent, 1), Some(1));
         assert_eq!(ids[1], browser);
 
-        // Disable global MRU mode -> Browser's pinned slot is preserved and returns to front,
+        // Disable global MRU mode -> original fixed slot order is preserved untouched,
         // and subsequent switches never reorder any cards.
         o.ignore_pins = false;
         o.sort_recent = false;
         o.normalize();
-        assert_eq!(o.active(), [browser, qq, wechat]);
+        assert_eq!(o.active(), [browser, wechat, qq]);
         assert!(o.pinned(browser));
         assert!(!o.promote_unpinned(wechat));
         assert!(!o.promote_unpinned(qq));
-        assert_eq!(o.active(), [browser, qq, wechat]);
+        assert_eq!(o.active(), [browser, wechat, qq]);
+    }
+
+    #[test]
+    fn recent_mode_preserves_fixed_pinned_slot_order_on_exit_and_new_pin() {
+        let mut o = Order::default();
+        o.sync(&live(&[1, 2, 3]));
+        assert!(o.set_pin(1, true));
+        assert!(o.set_pin(2, true));
+        assert_eq!(o.active(), [1, 2, 3]);
+        let slots_before = o.slots.clone();
+
+        // Enter recent mode with recent order [2, 1, 3]: only display view changes, slots untouched.
+        o.ignore_pins = true;
+        o.sort_recent = true;
+        for id in [3, 1, 2] {
+            o.promote_unpinned(id);
+        }
+        assert_eq!(o.active(), [2, 1, 3]);
+        assert_eq!(o.slots, slots_before);
+
+        // Disabling recent mode restores exact original fixed order [1, 2, 3].
+        o.ignore_pins = false;
+        o.sort_recent = false;
+        o.normalize();
+        assert_eq!(o.active(), [1, 2, 3]);
+
+        // Re-enter recent mode with recent order [2, 1, 3], then pin 3 and exit recent mode:
+        // original pinned order [1, 2] must stay intact and 3 appends -> [1, 2, 3].
+        o.ignore_pins = true;
+        o.sort_recent = true;
+        for id in [3, 1, 2] {
+            o.promote_unpinned(id);
+        }
+        assert_eq!(o.active(), [2, 1, 3]);
+        o.ignore_pins = false;
+        o.sort_recent = false;
+        assert!(o.set_pin(3, true));
+        o.normalize();
+        assert_eq!(o.active(), [1, 2, 3]);
+        assert!(o.pinned(1) && o.pinned(2) && o.pinned(3));
+    }
+
+    #[test]
+    fn mixed_pin_folder_set_pin_true_pins_all_members() {
+        let mut o = Order::default();
+        o.sync(&live(&[1, 2, 3]));
+        assert!(o.set_pin(1, true));
+        o.ignore_pins = true;
+        o.sort_recent = true;
+        // Drag pinned A (1) into unpinned C (3) in recent mode -> mixed pin flags inside folder.
+        assert!(o.merge(1, 3));
+        o.ignore_pins = false;
+        o.sort_recent = false;
+        assert!(o.set_pin(3, true));
+        o.normalize();
+        assert!(o.pinned(1));
+        assert!(o.pinned(3));
+        assert_eq!(o.folder(1), o.folder(3));
+        assert_ne!(o.folder(3), 0);
     }
 
     #[test]
@@ -595,14 +737,15 @@ mod tests {
             assert!(!o.promote_unpinned(id));
         }
         assert_eq!(o.active(), [2, 4, 1, 3, 5]);
-        // Pinned folder also stays locked in place while first_mru highlights previous app.
+        // Pinned folder stays locked in place while Alt+Tab prioritizes 1st pinned anchor (id=2).
         assert!(o.merge(1, 3));
         assert!(o.toggle(3));
         assert_eq!(o.active(), [2, 4, 3, 5]);
         assert!(!o.promote_unpinned(1));
         assert!(!o.promote_unpinned(5));
         assert_eq!(o.active(), [2, 4, 3, 5]);
-        assert_eq!(first_mru(&o, &o.active(), 3, &[3, 5, 2], 1), Some(3));
+        assert_eq!(first_mru(&o, &o.active(), 3, &[3, 5, 2], 1), Some(0));
+        assert_eq!(first_mru(&o, &o.active(), 2, &[2, 5, 3], 1), Some(1));
     }
     #[test]
     fn remove_live_closes_window_and_preserves_pinned_slot() {

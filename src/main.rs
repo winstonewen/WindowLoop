@@ -11,7 +11,8 @@ use windows_sys::Win32::{
     Graphics::{Dwm::*, Gdi::*},
     System::{LibraryLoader::*, Threading::*},
     UI::{
-        Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*,
+        Accessibility::*, Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*,
+        WindowsAndMessaging::*,
     },
 };
 mod folders;
@@ -122,18 +123,18 @@ unsafe extern "system" fn keys(code: i32, wp: usize, lp: isize) -> isize {
             }
             if HELD.load(SeqCst) {
                 if up && is_alt {
-                    HELD.store(false, SeqCst);
-                    send(FINISH, 1, 0);
+                    if HELD.compare_exchange(true, false, SeqCst, SeqCst).is_ok() {
+                        send(FINISH, 1, 0);
+                    }
                 } else if !up {
                     match key {
                         VK_ESCAPE | VK_RETURN => {
-                            HELD.store(false, SeqCst);
-                            send(FINISH, (key == VK_RETURN) as usize, 0);
+                            if HELD.compare_exchange(true, false, SeqCst, SeqCst).is_ok() {
+                                send(FINISH, (key == VK_RETURN) as usize, 0);
+                            }
                             return 1;
                         }
-                        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT
-                            if alt_flag =>
-                        {
+                        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT if alt_flag => {
                             send(
                                 STEP,
                                 1,
@@ -149,8 +150,9 @@ unsafe extern "system" fn keys(code: i32, wp: usize, lp: isize) -> isize {
                             return 1;
                         }
                         _ if !is_alt && !alt_flag => {
-                            HELD.store(false, SeqCst);
-                            send(FINISH, 1, 0);
+                            if HELD.compare_exchange(true, false, SeqCst, SeqCst).is_ok() {
+                                send(FINISH, 1, 0);
+                            }
                         }
                         _ => {}
                     }
@@ -312,6 +314,9 @@ struct State {
     shown_page: usize,
     error: bool,
     changed: bool,
+    ini_dirty: bool,
+    persist_notified: bool,
+    menu_tracking: bool,
     hover: Option<usize>,
     hover_close: Option<usize>,
     press_close: Option<usize>,
@@ -326,4 +331,6 @@ struct State {
     pending: Option<(usize, usize, u32, u8)>,
     restoring: Option<panel::FolderRestore>,
     update_ready: Option<bool>,
+    last_activity: Option<std::time::Instant>,
+    held_released_at: Option<std::time::Instant>,
 }

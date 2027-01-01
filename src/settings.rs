@@ -18,7 +18,13 @@ const OPTIONS: &[(Feature, &str, &str, &str, bool)] = &[
         "Sort by Recently Used",
         false,
     ),
-    (AutoUpdate, "auto_update", "自动检查更新", "Auto-Update", true),
+    (
+        AutoUpdate,
+        "auto_update",
+        "自动检查更新",
+        "Auto-Update",
+        true,
+    ),
 ];
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Features(u32);

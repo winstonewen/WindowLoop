@@ -25,8 +25,7 @@ fn rect_area(rect: RECT) -> u64 {
 }
 
 fn rank_rect(zoomed: bool, rect: Option<RECT>, work: Option<RECT>) -> (bool, u64) {
-    let covers = zoomed
-        || matches!((rect, work), (Some(r), Some(w)) if covers_work_area(r, w));
+    let covers = zoomed || matches!((rect, work), (Some(r), Some(w)) if covers_work_area(r, w));
     let area = rect.map_or(u64::MAX, rect_area);
     (covers, area)
 }
@@ -47,8 +46,7 @@ unsafe fn window_rank(h: HWND) -> (bool, u64) {
             }
             // Non-tool windows report their restore rectangle in workspace coordinates.
             rect = placement.rcNormalPosition;
-            if work.is_some()
-                && (GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0)
+            if work.is_some() && (GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0)
             {
                 OffsetRect(
                     &mut rect,
@@ -87,18 +85,114 @@ unsafe fn position_after(h: HWND, after: HWND) {
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchdogAction {
+    Wait,
+    Commit,
+    Cancel,
+}
+
+const WATCHDOG_HELD_STALE_MS: u128 = 200;
+const WATCHDOG_ASYNC_FALLBACK_IDLE_MS: u128 = 8_000;
+
+unsafe fn is_topmost(id: usize) -> bool {
+    GetWindowLongPtrW(hwnd(id), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0
+}
+
+fn plan_z_links(
+    members: &[(usize, bool)],
+    visible: &[(usize, bool)],
+) -> Vec<(usize, Option<usize>)> {
+    let mut topmost_ids = Vec::new();
+    let mut normal_ids = Vec::new();
+    for &(id, tm) in members {
+        if tm {
+            topmost_ids.push(id);
+        } else {
+            normal_ids.push(id);
+        }
+    }
+    let mut visible_topmost = Vec::new();
+    let mut visible_normal = Vec::new();
+    for &(id, tm) in visible {
+        if tm {
+            visible_topmost.push(id);
+        } else {
+            visible_normal.push(id);
+        }
+    }
+    let mut ops = Vec::new();
+    // If the foreground lead is topmost, raise the first non-topmost member to
+    // the top of the non-topmost band without demoting any topmost window.
+    if !topmost_ids.is_empty()
+        && !normal_ids.is_empty()
+        && members.first().is_some_and(|&(_, tm)| tm)
+        && visible_normal.first() != Some(&normal_ids[0])
+    {
+        ops.push((normal_ids[0], None));
+    }
+    for (band, vis_band) in [
+        (&topmost_ids, &visible_topmost),
+        (&normal_ids, &visible_normal),
+    ] {
+        for pair in band.windows(2) {
+            if !vis_band.windows(2).any(|w| w == pair) {
+                ops.push((pair[1], Some(pair[0])));
+            }
+        }
+    }
+    ops
+}
+
+fn resolve_member_from_owners(fg: usize, owners: &[usize], members: &[usize]) -> Option<usize> {
+    if fg == 0 {
+        return None;
+    }
+    if members.contains(&fg) {
+        return Some(fg);
+    }
+    owners.iter().copied().find(|id| members.contains(id))
+}
+
+unsafe fn member_for_foreground(fg: HWND, members: &[usize]) -> Option<usize> {
+    if fg.is_null() {
+        return None;
+    }
+    let fg_id = fg as usize;
+    if members.contains(&fg_id) {
+        return Some(fg_id);
+    }
+    let mut owners = Vec::with_capacity(4);
+    let root_owner = GetAncestor(fg, GA_ROOTOWNER) as usize;
+    if root_owner != 0 {
+        owners.push(root_owner);
+    }
+    let mut cur = GetWindow(fg, GW_OWNER);
+    let mut depth = 0;
+    while !cur.is_null() && depth < 16 {
+        owners.push(cur as usize);
+        cur = GetWindow(cur, GW_OWNER);
+        depth += 1;
+    }
+    if let Some(matched) = resolve_member_from_owners(fg_id, &owners, members) {
+        return Some(matched);
+    }
+    members
+        .iter()
+        .copied()
+        .find(|&id| destination(hwnd(id)) == fg)
+}
+
 // HWND_TOP without activation can leave the previous foreground window in
-// front of a group member. Chain members explicitly behind the active window.
+// front of a group member. Chain members explicitly within each Z-order band
+// without demoting user-pinned topmost windows.
 unsafe fn link_members(members: &[usize], visible: &[usize]) {
-    for pair in members.windows(2) {
-        let (prev, next) = (pair[0], pair[1]);
-        if visible.windows(2).any(|w| w == pair) {
-            continue;
-        }
-        let topmost = |id| GetWindowLongPtrW(hwnd(id), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
-        if topmost(prev) == topmost(next) {
-            position_after(hwnd(next), hwnd(prev));
-        }
+    let tagged_members: Vec<(usize, bool)> =
+        members.iter().map(|&id| (id, is_topmost(id))).collect();
+    let tagged_visible: Vec<(usize, bool)> =
+        visible.iter().map(|&id| (id, is_topmost(id))).collect();
+    for (win, after) in plan_z_links(&tagged_members, &tagged_visible) {
+        position_after(hwnd(win), after.map_or(HWND_TOP, hwnd));
     }
 }
 
@@ -166,12 +260,45 @@ impl State {
         );
         self.ids = self.order.active();
     }
-    pub fn persist(&mut self) {
+    pub fn persist(&mut self) -> bool {
         if self.demo {
-            return;
+            self.error = false;
+            return true;
         }
-        self.error = self.order.save(&self.path).is_err();
-        self.changed = self.error;
+        let mut order_err = false;
+        let mut ini_err = false;
+        if self.changed {
+            if !self.path.as_os_str().is_empty() && self.order.save(&self.path).is_ok() {
+                self.changed = false;
+            } else {
+                order_err = true;
+            }
+        }
+        if self.ini_dirty {
+            if !self.path.as_os_str().is_empty()
+                && self.features.save(&self.path.with_extension("ini")).is_ok()
+            {
+                self.ini_dirty = false;
+            } else {
+                ini_err = true;
+            }
+        }
+        self.error = order_err || ini_err;
+        if !self.error {
+            self.persist_notified = false;
+        }
+        !self.error
+    }
+    pub unsafe fn persist_and_notify(&mut self) {
+        if !self.persist() && !self.persist_notified {
+            self.persist_notified = true;
+            if self.h != 0 {
+                notify(i18n::tr(
+                    "文件夹或排序保存失败，请检查定序目录写入权限。",
+                    "Unable to save folders or order. Please check write permissions for the WindowLoop directory.",
+                ));
+            }
+        }
     }
     unsafe fn layout(&mut self) {
         let m = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
@@ -234,16 +361,24 @@ impl State {
             }
         }
     }
-    pub unsafe fn draw(&self) {
-        paint::render(self, false);
+    pub unsafe fn draw(&self) -> bool {
+        let ok = paint::render(self, false);
         ValidateRect(hwnd(self.h), null());
+        ok
     }
     unsafe fn dismiss_menu(&mut self) {
         self.menu_at = None;
         self.actions.clear();
         self.menu_hover = None;
         self.menu_page = 0;
+        self.menu_tracking = false;
         ShowWindow(hwnd(self.menu), SW_HIDE);
+    }
+    pub unsafe fn on_menu_leave(&mut self) {
+        self.menu_tracking = false;
+        if self.shown && self.menu_at.is_some() && self.menu_hover.take().is_some() {
+            paint::render(self, true);
+        }
     }
     pub unsafe fn reveal(&mut self) {
         if !self.shown || !HELD.load(SeqCst) || IsWindowVisible(hwnd(self.h)) != 0 {
@@ -272,13 +407,54 @@ impl State {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         self.previews();
-        // After the first frame only the lost-Alt-up watchdog needs polling when
-        // GetAsyncKeyState is observable; otherwise rely on the LL keyboard hook.
-        if ALT_ASYNC_OK.load(SeqCst) {
-            SetTimer(hwnd(self.h), 1, 35, None);
-        } else {
-            KillTimer(hwnd(self.h), 1);
+        // Keep the watchdog timer alive even when GetAsyncKeyState is blocked so we can
+        // re-probe async state recovery and avoid permanently wedging the panel.
+        let interval = if ALT_ASYNC_OK.load(SeqCst) { 35 } else { 80 };
+        SetTimer(hwnd(self.h), 1, interval, None);
+    }
+    pub unsafe fn watchdog_tick(&mut self) -> WatchdogAction {
+        let async_alt = down(VK_MENU) || down(VK_LMENU) || down(VK_RMENU);
+        let hook_alt = LALT_DOWN.load(SeqCst) || RALT_DOWN.load(SeqCst);
+        self.evaluate_watchdog(async_alt, hook_alt)
+    }
+    fn evaluate_watchdog(&mut self, async_alt: bool, hook_alt: bool) -> WatchdogAction {
+        if async_alt {
+            ALT_ASYNC_OK.store(true, SeqCst);
+            self.held_released_at = None;
+            return WatchdogAction::Wait;
         }
+        let async_ok = ALT_ASYNC_OK.load(SeqCst);
+        if async_ok || !hook_alt {
+            // Only commit if we atomically claim HELD; if the keyboard hook already
+            // cleared HELD (e.g. Esc cancel + rapid Alt release), wait for its FINISH.
+            if HELD.compare_exchange(true, false, SeqCst, SeqCst).is_ok() {
+                self.held_released_at = None;
+                return WatchdogAction::Commit;
+            }
+            let since = *self
+                .held_released_at
+                .get_or_insert_with(std::time::Instant::now);
+            if since.elapsed().as_millis() >= WATCHDOG_HELD_STALE_MS {
+                self.held_released_at = None;
+                return WatchdogAction::Cancel;
+            }
+            return WatchdogAction::Wait;
+        }
+        // Async key state is unreadable while hook still thinks Alt is down.
+        // If completely idle with no active menu/edit, cancel after safety timeout.
+        self.held_released_at = None;
+        if !self.editing
+            && self.menu_at.is_none()
+            && self
+                .last_activity
+                .is_some_and(|t| t.elapsed().as_millis() >= WATCHDOG_ASYNC_FALLBACK_IDLE_MS)
+            && HELD.compare_exchange(true, false, SeqCst, SeqCst).is_ok()
+        {
+            LALT_DOWN.store(false, SeqCst);
+            RALT_DOWN.store(false, SeqCst);
+            return WatchdogAction::Cancel;
+        }
+        WatchdogAction::Wait
     }
     pub fn record_recent(&mut self, id: usize) {
         let id = self.order.leader(id);
@@ -375,7 +551,6 @@ impl State {
                 self.last_foreground = current;
                 if self.order.promote_unpinned(current) {
                     self.ids = self.order.active();
-                    self.changed = true;
                 }
             }
             self.sel = first_mru(&self.order, &self.ids, current, &self.recent, delta).unwrap();
@@ -385,9 +560,12 @@ impl State {
             self.hover_close = None;
             self.press_close = None;
             self.editing = false;
+            self.last_activity = Some(std::time::Instant::now());
+            self.held_released_at = None;
             SetTimer(hwnd(self.h), 1, 10, None);
             return;
         }
+        self.last_activity = Some(std::time::Instant::now());
         self.dismiss_menu();
         if delta.abs() == 200 {
             self.turn_page(delta.signum());
@@ -416,6 +594,7 @@ impl State {
         self.draw();
     }
     pub unsafe fn turn_page(&mut self, dir: i32) {
+        self.last_activity = Some(std::time::Instant::now());
         let pages = self.ids.len().div_ceil(self.cap());
         if pages <= 1 {
             return;
@@ -519,7 +698,7 @@ impl State {
                 members.push(id);
             }
         }
-        if members.contains(&fg) {
+        if let Some(fg_member) = member_for_foreground(hwnd(fg), &members) {
             prioritize_normal(&mut members);
             // Check against the entire desktop, not only relative order inside
             // the folder: an unrelated maximized window can hide the second app.
@@ -531,8 +710,13 @@ impl State {
             if GetForegroundWindow() as usize != fg {
                 return;
             }
-            if fg != members[0] {
-                position_after(hwnd(members[0]), HWND_TOP);
+            if fg_member != members[0] {
+                let top = if is_topmost(members[0]) {
+                    HWND_TOPMOST
+                } else {
+                    HWND_TOP
+                };
+                position_after(hwnd(members[0]), top);
                 force_foreground(destination(hwnd(members[0])));
             }
             link_members(&members, &visible);
@@ -562,7 +746,12 @@ impl State {
         }
         // Foreground activation alone may do nothing if the lead already has focus.
         if raise {
-            position_after(target, HWND_TOP);
+            let top = if is_topmost(target as usize) {
+                HWND_TOPMOST
+            } else {
+                HWND_TOP
+            };
+            position_after(target, top);
         }
         let dest = destination(target);
         force_foreground(dest);
@@ -604,11 +793,7 @@ impl State {
         }
     }
     pub unsafe fn on_foreground(&mut self, fg: HWND) {
-        if self.shown
-            || !ENABLED.load(SeqCst)
-            || fg.is_null()
-            || IsWindow(fg) == 0
-        {
+        if self.shown || !ENABLED.load(SeqCst) || fg.is_null() || IsWindow(fg) == 0 {
             return;
         }
         let mut pid = 0;
@@ -655,7 +840,6 @@ impl State {
         self.last_foreground = target_id;
         if self.order.promote_unpinned(target_id) {
             self.ids = self.order.active();
-            self.persist();
         }
     }
     pub unsafe fn close_card(&mut self, i: usize, x: i32, y: i32) {
@@ -708,6 +892,8 @@ impl State {
         }
         let target_id = self.ids.get(self.sel).copied().unwrap_or(0);
         self.shown = false;
+        self.last_activity = None;
+        self.held_released_at = None;
         KillTimer(hwnd(self.h), 1);
         self.dismiss_menu();
         self.clear_thumbs();
@@ -726,7 +912,6 @@ impl State {
         if commit && !self.editing && target_id != 0 {
             if self.order.promote_unpinned(target_id) {
                 self.ids = self.order.active();
-                self.changed = true;
             }
             self.last_foreground = target_id;
             self.record_recent(target_id);
@@ -734,8 +919,8 @@ impl State {
                 self.activate_card(target_id);
             }
         }
-        if self.changed {
-            self.persist()
+        if self.changed || self.ini_dirty {
+            self.persist_and_notify();
         }
     }
     pub unsafe fn context(&mut self, i: usize, x: i32, y: i32) {
@@ -743,16 +928,26 @@ impl State {
         if self.actions.is_empty() {
             return;
         }
+        let need_panel_redraw = self.hover != Some(i) || self.hover_close.is_some();
         self.menu_page = 0;
         self.menu_hover = None;
+        self.menu_tracking = false;
         self.menu_at = Some(i);
         self.editing = true;
         self.hover = Some(i);
+        self.hover_close = None;
         let l = x.clamp(6, self.width - folders::MENU_W - 6);
         let t = y.clamp(6, self.height - self.menu_height() - 6);
         self.menu_origin = (self.origin.0 + self.px(l), self.origin.1 + self.px(t));
-        self.draw();
-        paint::render(self, true);
+        // Render and show the context menu immediately before any optional main-panel repaint.
+        // Roll back menu state if layered rendering fails so clicks can never hit stale visuals.
+        if !paint::render(self, true) {
+            self.dismiss_menu();
+            if need_panel_redraw {
+                self.draw();
+            }
+            return;
+        }
         SetWindowPos(
             hwnd(self.menu),
             HWND_TOPMOST,
@@ -762,11 +957,15 @@ impl State {
             self.px(self.menu_height()),
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        if need_panel_redraw {
+            self.draw();
+        }
     }
     pub unsafe fn mouse(&mut self, menu: bool, msg: u32, x: i32, y: i32) {
         if !self.shown {
             return;
         }
+        self.last_activity = Some(std::time::Instant::now());
         if menu {
             if self.menu_at.is_none() {
                 return;
@@ -774,22 +973,39 @@ impl State {
             let rows = self.menu_rows();
             let row = (y - 5).div_euclid(folders::ROW) as usize;
             let hover = (row < rows.len()).then_some(row);
-            if msg == WM_MOUSEMOVE && self.menu_hover != hover {
-                self.menu_hover = hover;
-                paint::render(self, true);
+            if msg == WM_MOUSEMOVE {
+                if !self.menu_tracking && self.menu != 0 {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd(self.menu),
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme) != 0 {
+                        self.menu_tracking = true;
+                    }
+                }
+                if self.menu_hover != hover {
+                    self.menu_hover = hover;
+                    paint::render(self, true);
+                }
             }
             if msg == WM_LBUTTONDOWN {
-                if let Some(&(_, action)) = rows.get(row) {
-                    if action == Action::More {
-                        self.menu_page =
-                            (self.menu_page + 1) % self.actions.len().div_ceil(folders::PER_PAGE);
-                        self.menu_hover = None;
-                        paint::render(self, true);
-                        return;
+                let picked = rows.get(row).map(|(_, a)| *a);
+                if picked == Some(Action::More) {
+                    self.menu_page =
+                        (self.menu_page + 1) % self.actions.len().div_ceil(folders::PER_PAGE);
+                    self.menu_hover = None;
+                    if !paint::render(self, true) {
+                        self.dismiss_menu();
+                        self.draw();
                     }
-                    self.manage(action);
+                    return;
                 }
                 self.dismiss_menu();
+                if let Some(action) = picked {
+                    self.manage(action);
+                }
                 self.draw();
             }
             return;
@@ -798,9 +1014,10 @@ impl State {
         let close_hit = self.hit_close(x, y);
         match msg {
             WM_RBUTTONDOWN => {
-                self.dismiss_menu();
                 if let Some(i) = hit {
-                    self.context(i, x, y)
+                    self.context(i, x, y);
+                } else {
+                    self.dismiss_menu();
                 }
             }
             WM_LBUTTONDOWN => {
@@ -824,6 +1041,9 @@ impl State {
             }
             WM_MOUSEMOVE => {
                 if self.menu_at.is_some() {
+                    if self.menu_hover.take().is_some() {
+                        paint::render(self, true);
+                    }
                     return;
                 }
                 if let Some(pressed) = self.press_close {
@@ -894,7 +1114,10 @@ impl State {
                                 self.order.drag(from, to);
                                 self.ids = self.order.active();
                                 self.sel = self.ids.iter().position(|&v| v == id).unwrap_or(0);
-                                self.persist();
+                                if !self.order.sort_recent {
+                                    self.changed = true;
+                                    self.persist();
+                                }
                             }
                         }
                         self.hover = None;
@@ -928,7 +1151,8 @@ unsafe fn force_foreground(dest: HWND) {
             GetWindowThreadProcessId(fg, null_mut())
         };
         let dst_tid = GetWindowThreadProcessId(dest, null_mut());
-        let attach_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let attach_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
         let attach_dst = dst_tid != 0
             && dst_tid != cur_tid
             && dst_tid != fg_tid
@@ -1132,13 +1356,180 @@ mod tests {
             let mut mi: MONITORINFO = zeroed();
             mi.cbSize = size_of::<MONITORINFO>() as u32;
             assert_ne!(GetMonitorInfoW(m, &mut mi), 0);
-            let mut s = State::default();
-            s.ids = vec![1, 2, 3, 4, 5, 6];
+            let mut s = State {
+                ids: vec![1, 2, 3, 4, 5, 6],
+                ..Default::default()
+            };
             s.layout();
             let pw = s.px(s.width);
             let ph = s.px(s.height);
             assert!(s.origin.0 >= mi.rcWork.left && s.origin.0 + pw <= mi.rcWork.right);
             assert!(s.origin.1 >= mi.rcWork.top && s.origin.1 + ph <= mi.rcWork.bottom);
         }
+    }
+
+    #[test]
+    fn persist_tracks_ini_and_order_failures_independently() {
+        let dir = std::env::temp_dir().join(format!(
+            "windowloop-persist-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let order_path = dir.join("WindowLoop.order");
+        let ini_tmp = dir.join("WindowLoop.ini.tmp");
+        let order_tmp = dir.join("WindowLoop.order.tmp");
+
+        // Block ini.tmp with a directory while order remains writable.
+        std::fs::create_dir(&ini_tmp).unwrap();
+        let mut s = State {
+            path: order_path.clone(),
+            ..Default::default()
+        };
+        s.update(vec![
+            Item {
+                id: 1,
+                title: "A".into(),
+                key: "a".into(),
+                icon: 0,
+            },
+            Item {
+                id: 2,
+                title: "B".into(),
+                key: "b".into(),
+                icon: 0,
+            },
+        ]);
+        s.order.set_pin(1, true);
+        s.features.set(PinMru, false);
+        s.changed = true;
+        s.ini_dirty = true;
+
+        assert!(!s.persist());
+        assert!(s.error, "order success must not mask ini failure");
+        assert!(!s.changed, "order succeeded so order dirty flag clears");
+        assert!(s.ini_dirty, "ini failed so ini_dirty must stay set");
+        assert!(order_path.exists());
+
+        // Remove blocker and retry (exit retry path): ini now succeeds and clears error.
+        std::fs::remove_dir(&ini_tmp).unwrap();
+        assert!(s.persist());
+        assert!(!s.error);
+        assert!(!s.ini_dirty);
+        assert!(order_path.with_extension("ini").exists());
+
+        // Reverse: block order.tmp while ini is writable.
+        std::fs::create_dir(&order_tmp).unwrap();
+        s.changed = true;
+        s.ini_dirty = true;
+        assert!(!s.persist());
+        assert!(s.error);
+        assert!(s.changed);
+        assert!(!s.ini_dirty);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_render_failure_rolls_back_menu_state() {
+        let mut s = State {
+            cols: 2,
+            rows: 1,
+            width: 524,
+            height: 248,
+            scale: 1.0,
+            shown: true,
+            ..Default::default()
+        };
+        s.update(vec![
+            Item {
+                id: 1,
+                title: "A".into(),
+                key: "a".into(),
+                icon: 0,
+            },
+            Item {
+                id: 2,
+                title: "B".into(),
+                key: "b".into(),
+                icon: 0,
+            },
+        ]);
+        // s.menu == 0 causes UpdateLayeredWindow / paint::render to fail.
+        unsafe { s.context(0, 60, 80) };
+        assert_eq!(s.menu_at, None);
+        assert!(s.actions.is_empty());
+        assert_eq!(s.menu_hover, None);
+    }
+
+    #[test]
+    fn watchdog_does_not_commit_after_esc_clears_held_and_recovers_when_async_blocked() {
+        let mut s = State {
+            shown: true,
+            last_activity: Some(std::time::Instant::now()),
+            ..Default::default()
+        };
+
+        // 1. Esc cleared HELD=false before Alt release: watchdog must NOT commit.
+        ALT_ASYNC_OK.store(true, SeqCst);
+        HELD.store(false, SeqCst);
+        assert_eq!(s.evaluate_watchdog(false, false), WatchdogAction::Wait);
+        assert!(!HELD.load(SeqCst));
+
+        // 2. Normal lost Alt-up with HELD=true and ALT_ASYNC_OK=true: watchdog claims HELD and commits.
+        HELD.store(true, SeqCst);
+        assert_eq!(s.evaluate_watchdog(false, false), WatchdogAction::Commit);
+        assert!(!HELD.load(SeqCst));
+
+        // 3. Async blocked (ALT_ASYNC_OK=false) recovers to true as soon as async_alt reads true.
+        ALT_ASYNC_OK.store(false, SeqCst);
+        HELD.store(true, SeqCst);
+        assert_eq!(s.evaluate_watchdog(true, true), WatchdogAction::Wait);
+        assert!(ALT_ASYNC_OK.load(SeqCst));
+
+        // 4. Async blocked + stuck hook Alt (lost Alt-up on elevated window) cancels after idle timeout.
+        ALT_ASYNC_OK.store(false, SeqCst);
+        HELD.store(true, SeqCst);
+        LALT_DOWN.store(true, SeqCst);
+        s.last_activity = Some(std::time::Instant::now() - std::time::Duration::from_secs(9));
+        assert_eq!(s.evaluate_watchdog(false, true), WatchdogAction::Cancel);
+        assert!(!HELD.load(SeqCst));
+        assert!(!LALT_DOWN.load(SeqCst));
+
+        // Clean up global atomics for subsequent tests.
+        ALT_ASYNC_OK.store(true, SeqCst);
+        HELD.store(false, SeqCst);
+        LALT_DOWN.store(false, SeqCst);
+        RALT_DOWN.store(false, SeqCst);
+    }
+
+    #[test]
+    fn z_order_planner_chains_within_bands_and_maps_modal_owners() {
+        // Non-topmost pair (e.g. WeChat + Orca): identical direct chaining.
+        assert_eq!(
+            plan_z_links(&[(10, false), (20, false)], &[]),
+            vec![(20, Some(10))]
+        );
+        // Mixed [normal_small, topmost_mid, normal_big]: links normal_big behind normal_small,
+        // never crosses into topmost band.
+        assert_eq!(
+            plan_z_links(&[(10, false), (30, true), (20, false)], &[]),
+            vec![(20, Some(10))]
+        );
+        // Lead is topmost, followed by two non-topmost windows: raises first normal to HWND_TOP
+        // and chains the second behind it, plus chains multiple topmost windows within topmost band.
+        assert_eq!(
+            plan_z_links(&[(30, true), (31, true), (10, false), (20, false)], &[]),
+            vec![(10, None), (31, Some(30)), (20, Some(10))]
+        );
+        // Modal popup owned by member 10 resolves back to member 10.
+        assert_eq!(
+            resolve_member_from_owners(999, &[500, 10], &[10, 20]),
+            Some(10)
+        );
+        assert_eq!(resolve_member_from_owners(888, &[777], &[10, 20]), None);
     }
 }
