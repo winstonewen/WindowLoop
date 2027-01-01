@@ -45,10 +45,10 @@ Windows' built-in `Alt+Tab` constantly shuffles your windows based on recency. E
 
 - **Liquid Glass UI & DWM Live Thumbnails**: Translucent frosted backdrop with specular highlights, smooth shadows, and real-time DWM window previews—plus a toggle in the tray to switch off blur whenever you prefer.
 - **Instant Performance**: Optimized render cache and native Win32 pipeline (`<70 ms` popup latency, `~6 ms` warm redraws, zero Electron/WebView overhead).
-- **Pinning & Predictable Ordering**:
-  - Right-click any card to **Pin here** or **Unpin** so favorite windows stay locked in fixed front slots; or enable **Sort by Recently Used** in tray **Features** to sort all windows and folders globally by recency (active app at slot #1, previous app at slot #2, highlighted by default on `Alt+Tab`). Turning it off restores your pinned slots intact.
-  - Unpinned windows automatically move to the front of the unpinned section when used, keeping recent work effortless to reach.
-  - Drag cards to the **edge** of another card to reorder within the same pin group.
+- **True Fixed Ordering & Optional MRU Mode**:
+  - **Fixed Order (Default)**: All windows and folders—both pinned and unpinned—stay strictly locked in place when you switch between them. Pressing `Alt+Tab` never shuffles cards; instead, the highlight box jumps directly to your previously used app for instant one-tap toggling while preserving spatial muscle memory.
+  - Right-click any card to **Pin here** or **Unpin** so favorite windows stay in the front pinned group and remember their slots across restarts; drag cards to the **edge** of another card to reorder within the same group.
+  - Prefer native recency ordering? Enable **Sort by Recently Used** in tray **Features** to sort all windows and folders globally by recency (active app at slot #1, previous app at slot #2, highlighted by default on `Alt+Tab`). Turning it off immediately restores your fixed pinned slots intact.
 - **Windows 11 Adaptive Grid**: Automatically adjusts card scale and grid dimensions to your system DPI, monitor work area, and window count—larger, crisper cards when fewer windows are open, smoothly compacting as you open more (up to 7 columns per row with `Page Up` / `Page Down` and mouse-wheel paging).
 - **Minimal Tray Footprint & Auto-Update**: Clean right-click menu with **Features** (`Window Folders`, `Liquid Glass`, `Sort by Recently Used`, `Auto-Update`), **Launch at Startup**, **Check for Updates**, and **Quit WindowLoop**. Built-in GitHub updater uses Windows WinHTTP + SHA-256 verification to silently replace and restart with zero external dependencies. Exits cleanly and immediately restores Windows' default `Alt+Tab`.
 

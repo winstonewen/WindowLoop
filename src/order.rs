@@ -12,7 +12,7 @@ pub struct Order {
     pub names: std::collections::BTreeMap<u32, String>,
     pub expand: bool,
     pub ignore_pins: bool,
-    pub promote_pinned: bool,
+    pub sort_recent: bool,
 }
 impl Order {
     pub fn load(p: &Path) -> Self {
@@ -267,6 +267,9 @@ impl Order {
         true
     }
     pub fn promote_unpinned(&mut self, id: usize) -> bool {
+        if !self.sort_recent {
+            return false;
+        }
         let id = self.leader(id);
         let before: Vec<usize> = self.active();
         self.normalize();
@@ -274,9 +277,6 @@ impl Order {
             return self.active() != before;
         };
         let pinned = self.pinned(id);
-        if pinned && !self.promote_pinned {
-            return self.active() != before;
-        }
         let group = self.folder(id);
         if group != 0 {
             let ignore = self.ignore_pins;
@@ -460,7 +460,7 @@ mod tests {
 
         // Enable global MRU mode: every switch promotes to index 0 and Alt+Tab defaults to index 1.
         o.ignore_pins = true;
-        o.promote_pinned = true;
+        o.sort_recent = true;
         let mut recent = vec![browser, wechat, qq];
 
         // In Browser -> switch to WeChat.
@@ -490,12 +490,16 @@ mod tests {
         assert_eq!(first_mru(&o, &ids, qq, &recent, 1), Some(1));
         assert_eq!(ids[1], browser);
 
-        // Disable global MRU mode -> Browser's pinned slot is preserved and returns to front.
+        // Disable global MRU mode -> Browser's pinned slot is preserved and returns to front,
+        // and subsequent switches never reorder any cards.
         o.ignore_pins = false;
-        o.promote_pinned = false;
+        o.sort_recent = false;
         o.normalize();
         assert_eq!(o.active(), [browser, qq, wechat]);
         assert!(o.pinned(browser));
+        assert!(!o.promote_unpinned(wechat));
+        assert!(!o.promote_unpinned(qq));
+        assert_eq!(o.active(), [browser, qq, wechat]);
     }
 
     #[test]
@@ -576,50 +580,29 @@ mod tests {
         assert!(o.pinned(1));
     }
     #[test]
-    fn promote_unpinned_moves_to_front_of_unpinned_only() {
+    fn fixed_order_never_reorders_pinned_or_unpinned_on_switch() {
         let mut o = Order::default();
         o.sync(&live(&[1, 2, 3, 4, 5]));
-        o.toggle(2);
-        o.toggle(4);
-        assert_eq!(o.active(), [2, 4, 1, 3, 5]);
-        // Switching to unpinned 5 moves it right after pinned [2, 4].
-        assert!(o.promote_unpinned(5));
-        assert_eq!(o.active(), [2, 4, 5, 1, 3]);
-        // Already at front of unpinned -> no change.
+        // Even with zero pinned windows, default fixed-order mode never moves cards on switch.
         assert!(!o.promote_unpinned(5));
-        // Switching to pinned 4 does not change order by default.
-        assert!(!o.promote_unpinned(4));
-        assert_eq!(o.active(), [2, 4, 5, 1, 3]);
-    }
-    #[test]
-    fn promote_pinned_reorders_pinned_zone_only_when_enabled() {
-        let mut o = Order::default();
-        o.sync(&live(&[1, 2, 3, 4, 5]));
+        assert!(!o.promote_unpinned(3));
+        assert_eq!(o.active(), [1, 2, 3, 4, 5]);
+        // Pinning moves pinned items to the front, and neither pinned nor unpinned items shift on switch.
         o.toggle(2);
         o.toggle(4);
         assert_eq!(o.active(), [2, 4, 1, 3, 5]);
-        // Disabled by default: pinned windows stay fixed.
-        assert!(!o.promote_unpinned(4));
+        for id in [4, 2, 5, 3, 1] {
+            assert!(!o.promote_unpinned(id));
+        }
         assert_eq!(o.active(), [2, 4, 1, 3, 5]);
-        // Enabled: pinned windows reorder among themselves by recency.
-        o.promote_pinned = true;
-        assert!(o.promote_unpinned(4));
-        assert_eq!(o.active(), [4, 2, 1, 3, 5]);
-        assert!(!o.promote_unpinned(4));
-        // Unpinned windows remain strictly behind the pinned zone.
-        assert!(o.promote_unpinned(5));
-        assert_eq!(o.active(), [4, 2, 5, 1, 3]);
-        // Pinned folder moves together to the front of the pinned zone.
+        // Pinned folder also stays locked in place while first_mru highlights previous app.
         assert!(o.merge(1, 3));
         assert!(o.toggle(3));
-        assert_eq!(o.active(), [4, 2, 3, 5]);
-        assert!(o.promote_unpinned(1));
-        assert_eq!(o.active(), [3, 4, 2, 5]);
-        assert_eq!(o.members(3), [3, 1]);
-        // Disabling again locks pinned order immediately.
-        o.promote_pinned = false;
-        assert!(!o.promote_unpinned(2));
-        assert_eq!(o.active(), [3, 4, 2, 5]);
+        assert_eq!(o.active(), [2, 4, 3, 5]);
+        assert!(!o.promote_unpinned(1));
+        assert!(!o.promote_unpinned(5));
+        assert_eq!(o.active(), [2, 4, 3, 5]);
+        assert_eq!(first_mru(&o, &o.active(), 3, &[3, 5, 2], 1), Some(3));
     }
     #[test]
     fn remove_live_closes_window_and_preserves_pinned_slot() {

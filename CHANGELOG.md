@@ -2,6 +2,15 @@
 
 All notable changes to **WindowLoop (定序)** are documented in this file.
 
+## [0.2.3] - 2027-01-01
+
+### Fixed & Changed
+- **True Fixed Order by Default (Closes #1)**: In the default fixed-order mode (**Sort by Recently Used** / `按最近使用排序` off), **neither pinned nor unpinned windows or folders automatically reorder when switching**. Every card stays locked in its exact position so you keep spatial muscle memory, while pressing `Alt+Tab` moves the selection highlight directly to your previously used app for instant one-tap toggling.
+- **Clear Two-Mode Separation**:
+  - **Fixed Order (Default)**: All cards stay completely motionless on switch; **Pin here** keeps favorite apps in the front group and remembers their slots across restarts.
+  - **Sort by Recently Used (`按最近使用排序`)**: Sorts all windows and folders globally by recency (slot #1 = active, slot #2 = previous, `Alt+Tab` highlights slot #2); turning it off immediately restores all pinned slots intact.
+- **Updated Documentation & Tests**: Clarified fixed-order vs. recent-order behavior in `README.md` and `README.zh-CN.md`, and replaced legacy unpinned-promotion tests with `fixed_order_never_reorders_pinned_or_unpinned_on_switch`.
+
 ## [0.2.2] - 2027-01-01
 
 ### Added

@@ -91,7 +91,7 @@ impl State {
         let recent_all = self.features.on(PinMru);
         self.order.expand = !self.features.on(Folders);
         self.order.ignore_pins = recent_all;
-        self.order.promote_pinned = recent_all;
+        self.order.sort_recent = recent_all;
         self.order.normalize();
         if recent_all {
             self.sync_order_to_recent();
